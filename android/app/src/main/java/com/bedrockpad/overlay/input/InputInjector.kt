@@ -2,7 +2,6 @@ package com.bedrockpad.overlay.input
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
@@ -15,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import java.io.OutputStreamWriter
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ActiveBackend {
     SHIZUKU,
@@ -31,19 +31,23 @@ interface InputBackend {
 
 /**
  * Privileged zero-root input dispatcher using Shizuku shell process & InputManager reflection
- * for low-latency ACTION_DOWN / ACTION_UP key events and mouse motion injection.
+ * for low-latency key events and mouse motion injection.
  */
 class ShizukuInputBackend : InputBackend {
     override val backendType: ActiveBackend = ActiveBackend.SHIZUKU
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inputManagerPermitted = AtomicBoolean(true)
     private var shellProcess: Process? = null
     private var shellWriter: OutputStreamWriter? = null
 
+    @Synchronized
     private fun ensureShell(): OutputStreamWriter? {
-        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED || !Shizuku.pingBinder()) {
-            return null
-        }
+        val granted = runCatching {
+            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) return null
+
         val currentProc = shellProcess
         if (currentProc != null && currentProc.isAlive && shellWriter != null) {
             return shellWriter
@@ -57,6 +61,13 @@ class ShizukuInputBackend : InputBackend {
             ).apply { isAccessible = true }
             val proc = method.invoke(null, arrayOf("sh"), null, null) as Process
             shellProcess = proc
+            // Drain stdout & stderr so shell pipes never fill up and stall input commands
+            ioScope.launch {
+                runCatching { proc.inputStream.bufferedReader().forEachLine { } }
+            }
+            ioScope.launch {
+                runCatching { proc.errorStream.bufferedReader().forEachLine { } }
+            }
             OutputStreamWriter(proc.outputStream).also { shellWriter = it }
         }.getOrNull()
     }
@@ -64,17 +75,26 @@ class ShizukuInputBackend : InputBackend {
     override fun sendKey(keyCode: Int, isDown: Boolean, metaState: Int) {
         if (keyCode <= 0) return
         ioScope.launch {
-            val injectedDirectly = runCatching {
-                injectViaAndroidInputManager(buildKeyEvent(keyCode, isDown, metaState))
-            }.getOrDefault(false)
-
-            if (!injectedDirectly) {
-                val writer = ensureShell() ?: return@launch
-                if (isDown) {
-                    runCatching {
-                        writer.write("input keyevent --longpress $keyCode\n")
-                        writer.flush()
+            val injectedDirectly = if (inputManagerPermitted.get()) {
+                runCatching {
+                    injectViaAndroidInputManager(buildKeyEvent(keyCode, isDown, metaState))
+                }.onFailure { err ->
+                    if (err is SecurityException) {
+                        inputManagerPermitted.set(false)
                     }
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+
+            if (!injectedDirectly && isDown) {
+                val writer = ensureShell() ?: return@launch
+                runCatching {
+                    writer.write("input keyevent $keyCode\n")
+                    writer.flush()
+                }.onFailure {
+                    shellProcess = null
+                    shellWriter = null
                 }
             }
         }
@@ -82,35 +102,47 @@ class ShizukuInputBackend : InputBackend {
 
     override fun sendMouseButton(button: Int, isDown: Boolean, screenX: Float, screenY: Float) {
         ioScope.launch {
-            val injectedDirectly = runCatching {
-                val action = if (isDown) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
-                val now = SystemClock.uptimeMillis()
-                val ev = MotionEvent.obtain(
-                    now,
-                    now,
-                    action,
-                    screenX,
-                    screenY,
-                    0
-                ).apply {
-                    source = InputDevice.SOURCE_MOUSE
-                }
-                val result = injectViaAndroidInputManager(ev)
-                ev.recycle()
-                result
-            }.getOrDefault(false)
+            val injectedDirectly = if (inputManagerPermitted.get()) {
+                runCatching {
+                    val action = if (isDown) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
+                    val now = SystemClock.uptimeMillis()
+                    val ev = MotionEvent.obtain(
+                        now,
+                        now,
+                        action,
+                        screenX,
+                        screenY,
+                        0
+                    ).apply {
+                        source = InputDevice.SOURCE_MOUSE
+                    }
+                    val result = injectViaAndroidInputManager(ev)
+                    ev.recycle()
+                    result
+                }.onFailure { err ->
+                    if (err is SecurityException) {
+                        inputManagerPermitted.set(false)
+                    }
+                }.getOrDefault(false)
+            } else {
+                false
+            }
 
             if (!injectedDirectly && isDown) {
                 val writer = ensureShell() ?: return@launch
                 runCatching {
-                    writer.write("input tap ${screenX.toInt()} ${screenY.toInt()}\n")
+                    writer.write("input tap ${screenX.toInt().coerceAtLeast(1)} ${screenY.toInt().coerceAtLeast(1)}\n")
                     writer.flush()
+                }.onFailure {
+                    shellProcess = null
+                    shellWriter = null
                 }
             }
         }
     }
 
     override fun sendMouseMove(deltaX: Float, deltaY: Float, absX: Float, absY: Float) {
+        if (!inputManagerPermitted.get()) return
         ioScope.launch {
             runCatching {
                 val now = SystemClock.uptimeMillis()
@@ -126,6 +158,10 @@ class ShizukuInputBackend : InputBackend {
                 }
                 injectViaAndroidInputManager(ev)
                 ev.recycle()
+            }.onFailure { err ->
+                if (err is SecurityException) {
+                    inputManagerPermitted.set(false)
+                }
             }
         }
     }
@@ -163,7 +199,8 @@ class ShizukuInputBackend : InputBackend {
 }
 
 /**
- * Non-rooted fallback using AccessibilityService gesture dispatch and global system actions.
+ * Non-rooted fallback using AccessibilityService global navigation and explicit cursor taps.
+ * Never injects blind center-screen taps on key presses so active Minecraft touch gestures are never interrupted.
  */
 class AccessibilityInputBackend : InputBackend {
     override val backendType: ActiveBackend = ActiveBackend.ACCESSIBILITY
@@ -171,14 +208,14 @@ class AccessibilityInputBackend : InputBackend {
     override fun sendKey(keyCode: Int, isDown: Boolean, metaState: Int) {
         if (!isDown) return
         val service = BedrockAccessibilityService.instance ?: return
-        when (keyCode) {
-            KeyEvent.KEYCODE_ESCAPE -> service.performGlobalBack()
-            else -> service.dispatchTapFallback()
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            service.performGlobalBack()
         }
     }
 
     override fun sendMouseButton(button: Int, isDown: Boolean, screenX: Float, screenY: Float) {
         if (!isDown) return
+        if (screenX <= 0f || screenY <= 0f) return
         BedrockAccessibilityService.instance?.dispatchTapAt(screenX, screenY)
     }
 

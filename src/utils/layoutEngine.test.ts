@@ -4,6 +4,7 @@ import {
   buildMacroExecutionTimeline,
   clampButtonPosition,
   cloneButtonInList,
+  computeTouchClusters,
   computeVirtualCursorDelta,
   exportProfileToJson,
   hitTestButton,
@@ -320,3 +321,20 @@ test('importProfileFromJson rejects malformed or incomplete JSON payloads', () =
   assert.throws(() => importProfileFromJson('{bad json'), /Invalid JSON syntax/);
   assert.throws(() => importProfileFromJson('{"hello": "world"}'), /Unrecognized JSON format/);
 });
+
+test('computeTouchClusters merges hotbar swipeable keys while keeping joystick and standalone tiles isolated', () => {
+  const pvp = PRESET_PROFILES[0];
+  const clusters = computeTouchClusters(pvp.buttons, 920, 518, 1, 28);
+  const hotbarCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'hotbar_1'));
+  assert.ok(hotbarCluster);
+  assert.equal(hotbarCluster.buttons.filter((b) => b.id.startsWith('hotbar_')).length, 9);
+
+  const stickCluster = clusters.find((c) => c.buttons.some((b) => b.actionType === 'joystick'));
+  assert.ok(stickCluster);
+  assert.equal(stickCluster.buttons.length, 1);
+
+  const kbCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'pv_kb'));
+  assert.ok(kbCluster);
+  assert.equal(kbCluster.buttons.length, 1);
+});
+

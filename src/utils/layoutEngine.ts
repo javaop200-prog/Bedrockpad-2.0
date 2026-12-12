@@ -370,3 +370,103 @@ export function importProfileFromJson(
 
   return { profile: importedProfile, settings: importedSettings };
 }
+
+export interface TouchClusterWindow {
+  leftPx: number;
+  topPx: number;
+  rightPx: number;
+  bottomPx: number;
+  buttons: ControlButtonData[];
+}
+
+export function computeTouchClusters(
+  buttons: ControlButtonData[],
+  screenW: number,
+  screenH: number,
+  densityScale = 1,
+  adjacencyGapDp = 28
+): TouchClusterWindow[] {
+  if (buttons.length === 0) return [];
+  const gapPx = adjacencyGapDp * densityScale;
+
+  interface RectBox {
+    btn: ControlButtonData;
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  }
+
+  const boxes: RectBox[] = buttons.map((btn) => {
+    const left = btn.xFraction * screenW;
+    const top = btn.yFraction * screenH;
+    return {
+      btn,
+      left,
+      top,
+      right: left + btn.widthDp * densityScale,
+      bottom: top + btn.heightDp * densityScale,
+    };
+  });
+
+  const n = boxes.length;
+  const visited = new Array<boolean>(n).fill(false);
+  const clusters: TouchClusterWindow[] = [];
+
+  const canSwipeMerge = (a: RectBox, b: RectBox): boolean => {
+    if (a.btn.actionType === 'joystick' || b.btn.actionType === 'joystick') return false;
+    if (!a.btn.swipeable && !b.btn.swipeable) return false;
+    const sameGroup = Boolean(a.btn.swipeGroup) && a.btn.swipeGroup === b.btn.swipeGroup;
+    const margin = sameGroup ? gapPx * 1.8 : gapPx;
+    return !(
+      a.right + margin < b.left ||
+      b.right + margin < a.left ||
+      a.bottom + margin < b.top ||
+      b.bottom + margin < a.top
+    );
+  };
+
+  for (let i = 0; i < n; i++) {
+    if (visited[i]) continue;
+    visited[i] = true;
+    const queue = [i];
+    const memberIndices: number[] = [];
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      memberIndices.push(curr);
+      for (let j = 0; j < n; j++) {
+        if (!visited[j] && canSwipeMerge(boxes[curr], boxes[j])) {
+          visited[j] = true;
+          queue.push(j);
+        }
+      }
+    }
+
+    let leftPx = Infinity;
+    let topPx = Infinity;
+    let rightPx = -Infinity;
+    let bottomPx = -Infinity;
+    const memberButtons: ControlButtonData[] = [];
+
+    for (const idx of memberIndices) {
+      const box = boxes[idx];
+      leftPx = Math.min(leftPx, box.left);
+      topPx = Math.min(topPx, box.top);
+      rightPx = Math.max(rightPx, box.right);
+      bottomPx = Math.max(bottomPx, box.bottom);
+      memberButtons.push(box.btn);
+    }
+
+    clusters.push({
+      leftPx,
+      topPx,
+      rightPx,
+      bottomPx,
+      buttons: memberButtons,
+    });
+  }
+
+  return clusters;
+}
+

@@ -28,6 +28,7 @@ import com.bedrockpad.overlay.service.BedrockAccessibilityService
 import com.bedrockpad.overlay.service.OverlayForegroundService
 import com.bedrockpad.overlay.ui.HomeDashboardScreen
 import com.bedrockpad.overlay.ui.theme.BedrockPadTheme
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
@@ -48,8 +49,10 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri ?: return@registerForActivityResult
-        val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return@registerForActivityResult
-        kotlinx.coroutines.MainScope().launch {
+        val text = runCatching {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull() ?: return@registerForActivityResult
+        lifecycleScope.launch {
             repository.importProfileJson(text)
                 .onSuccess { Toast.makeText(this@MainActivity, "Imported ${it.name}", Toast.LENGTH_SHORT).show() }
                 .onFailure { Toast.makeText(this@MainActivity, "Invalid JSON layout", Toast.LENGTH_SHORT).show() }
@@ -61,15 +64,19 @@ class MainActivity : ComponentActivity() {
     ) { uri: Uri? ->
         val json = pendingExportJson ?: return@registerForActivityResult
         uri ?: return@registerForActivityResult
-        contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(json) }
-        Toast.makeText(this, "Control layout exported", Toast.LENGTH_SHORT).show()
+        runCatching {
+            contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(json) }
+            Toast.makeText(this, "Control layout exported", Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         repository = ProfileRepository(applicationContext)
-        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
 
         setContent {
             BedrockPadTheme {
@@ -101,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestShizukuPermission = {
                         if (InputInjector.isShizukuAvailable()) {
-                            Shizuku.requestPermission(1001)
+                            runCatching { Shizuku.requestPermission(1001) }
                         } else {
                             Toast.makeText(this, "Start Shizuku app first or enable Accessibility.", Toast.LENGTH_SHORT).show()
                         }
@@ -131,17 +138,25 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener) }
         super.onDestroy()
     }
 
     private fun launchOverlayAndMinecraft() {
-        if (!Settings.canDrawOverlays(this)) return
-        val serviceIntent = Intent(this, OverlayForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.startForegroundService(this, serviceIntent)
-        } else {
-            startService(serviceIntent)
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Grant 'Display over other apps' first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val serviceIntent = Intent(this, OverlayForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(this, serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        }.onFailure {
+            Toast.makeText(this, "Could not start overlay service: ${it.message}", Toast.LENGTH_LONG).show()
+            return
         }
 
         val mcIntent = packageManager.getLaunchIntentForPackage("com.mojang.minecraftpe")

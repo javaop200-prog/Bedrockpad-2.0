@@ -28,21 +28,20 @@ class BedrockAccessibilityService : AccessibilityService() {
     }
 
     fun performGlobalBack() {
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }
     }
 
     fun dispatchTapAt(x: Float, y: Float, durationMs: Long = 35L) {
-        val safeX = x.coerceAtLeast(1f)
-        val safeY = y.coerceAtLeast(1f)
-        val path = Path().apply { moveTo(safeX, safeY) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-    }
-
-    fun dispatchTapFallback() {
+        if (!x.isFinite() || !y.isFinite()) return
         val metrics = resources.displayMetrics
-        dispatchTapAt(metrics.widthPixels * 0.5f, metrics.heightPixels * 0.5f)
+        val safeX = x.coerceIn(1f, (metrics.widthPixels - 1).coerceAtLeast(1).toFloat())
+        val safeY = y.coerceIn(1f, (metrics.heightPixels - 1).coerceAtLeast(1).toFloat())
+        runCatching {
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(15L, 250L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        }
     }
 
     companion object {
