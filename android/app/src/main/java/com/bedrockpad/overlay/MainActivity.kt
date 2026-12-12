@@ -1,5 +1,6 @@
 package com.bedrockpad.overlay
 
+import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -43,6 +44,12 @@ class MainActivity : ComponentActivity() {
         if (grantResult != PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "Shizuku denied; Accessibility fallback active.", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Foreground service starts regardless; notification permission only makes status visible
     }
 
     private val importJsonLauncher = registerForActivityResult(
@@ -100,30 +107,46 @@ class MainActivity : ComponentActivity() {
                     activeProfileId = activeProfileId,
                     settings = settings,
                     onRequestOverlayPermission = {
-                        val intent = Intent(
+                        val targeted = Intent(
                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             Uri.parse("package:$packageName")
                         )
-                        startActivity(intent)
+                        val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                        runCatching { startActivity(targeted) }
+                            .onFailure {
+                                runCatching { startActivity(fallback) }
+                                    .onFailure {
+                                        Toast.makeText(this, "Open Android Settings > Apps > BedrockPad > Display over other apps", Toast.LENGTH_LONG).show()
+                                    }
+                            }
                     },
                     onRequestShizukuPermission = {
                         if (InputInjector.isShizukuAvailable()) {
                             runCatching { Shizuku.requestPermission(1001) }
+                                .onFailure { Toast.makeText(this, "Unable to request Shizuku permission", Toast.LENGTH_SHORT).show() }
                         } else {
                             Toast.makeText(this, "Start Shizuku app first or enable Accessibility.", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onOpenAccessibilitySettings = {
-                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                            .onFailure { Toast.makeText(this, "Open Android Settings > Accessibility", Toast.LENGTH_SHORT).show() }
                     },
                     onSelectProfile = { id -> scope.launch { repository.setActiveProfileId(id) } },
                     onCreateProfile = { scope.launch { repository.createProfile("Custom ${profiles.size + 1}") } },
                     onDuplicateProfile = { id -> scope.launch { repository.duplicateProfile(id) } },
                     onDeleteProfile = { id -> scope.launch { repository.deleteProfile(id) } },
-                    onImportJson = { importJsonLauncher.launch(arrayOf("application/json", "*/*")) },
+                    onImportJson = {
+                        runCatching { importJsonLauncher.launch(arrayOf("application/json", "*/*")) }
+                            .onFailure { Toast.makeText(this, "File picker unavailable", Toast.LENGTH_SHORT).show() }
+                    },
                     onExportJson = { profile: ControlProfile ->
                         pendingExportJson = ControlJsonSerializer.exportProfile(profile, settings)
-                        exportJsonLauncher.launch("${profile.name.lowercase().replace(" ", "_")}.json")
+                        runCatching {
+                            exportJsonLauncher.launch("${profile.name.lowercase().replace(" ", "_")}.json")
+                        }.onFailure {
+                            Toast.makeText(this, "Could not open save dialog", Toast.LENGTH_SHORT).show()
+                        }
                     },
                     onUpdateSettings = { next -> scope.launch { repository.saveSettings(next) } },
                     onLaunchOverlayAndMinecraft = { launchOverlayAndMinecraft() }
@@ -147,6 +170,12 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Grant 'Display over other apps' first", Toast.LENGTH_SHORT).show()
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
+
         runCatching {
             val serviceIntent = Intent(this, OverlayForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -162,7 +191,10 @@ class MainActivity : ComponentActivity() {
         val mcIntent = packageManager.getLaunchIntentForPackage("com.mojang.minecraftpe")
         if (mcIntent != null) {
             mcIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(mcIntent)
+            runCatching { startActivity(mcIntent) }
+                .onFailure {
+                    Toast.makeText(this, "Overlay started; open Minecraft manually", Toast.LENGTH_LONG).show()
+                }
         } else {
             Toast.makeText(this, "Overlay started (Minecraft Bedrock not installed)", Toast.LENGTH_LONG).show()
         }

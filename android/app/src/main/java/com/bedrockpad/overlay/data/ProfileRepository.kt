@@ -25,19 +25,53 @@ class ProfileRepository(private val context: Context) {
         val SETTINGS_JSON = stringPreferencesKey("settings_json")
     }
 
+    private fun sanitizeButton(btn: com.bedrockpad.overlay.model.ControlButtonData): com.bedrockpad.overlay.model.ControlButtonData {
+        val safeW = btn.widthDp.takeIf { it.isFinite() }?.coerceIn(24f, 220f) ?: 58f
+        val safeH = btn.heightDp.takeIf { it.isFinite() }?.coerceIn(24f, 220f) ?: 56f
+        val safeX = btn.xFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.96f) ?: 0.5f
+        val safeY = btn.yFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.96f) ?: 0.5f
+        val safeOpacity = btn.bgOpacity.takeIf { it.isFinite() }?.coerceIn(0.05f, 1f) ?: 0.52f
+        val safeCorner = btn.cornerRadiusDp.takeIf { it.isFinite() }?.coerceIn(0f, 999f) ?: 2f
+        val safeStroke = btn.strokeWidthDp.takeIf { it.isFinite() }?.coerceIn(0f, 8f) ?: 1f
+        return btn.copy(
+            xFraction = safeX,
+            yFraction = safeY,
+            widthDp = safeW,
+            heightDp = safeH,
+            bgOpacity = safeOpacity,
+            cornerRadiusDp = safeCorner,
+            strokeWidthDp = safeStroke
+        )
+    }
+
+    private fun sanitizeProfiles(list: List<ControlProfile>): List<ControlProfile> {
+        val cleaned = list
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+            .map { profile ->
+                profile.copy(
+                    buttons = profile.buttons
+                        .filter { it.id.isNotBlank() }
+                        .distinctBy { it.id }
+                        .map { sanitizeButton(it) }
+                )
+            }
+        return cleaned.ifEmpty { DefaultProfiles.presets() }
+    }
+
     val profilesFlow: Flow<List<ControlProfile>> = context.bedrockDataStore.data.map { prefs ->
         val raw = prefs[Keys.PROFILES_JSON]
         if (raw.isNullOrBlank()) {
             DefaultProfiles.presets()
         } else {
             runCatching {
-                ControlJsonSerializer.json.decodeFromString<List<ControlProfile>>(raw)
+                sanitizeProfiles(ControlJsonSerializer.json.decodeFromString<List<ControlProfile>>(raw))
             }.getOrElse { DefaultProfiles.presets() }
         }
     }
 
     val activeProfileIdFlow: Flow<String> = context.bedrockDataStore.data.map { prefs ->
-        prefs[Keys.ACTIVE_PROFILE_ID] ?: DefaultProfiles.presets().first().id
+        prefs[Keys.ACTIVE_PROFILE_ID]?.takeIf { it.isNotBlank() } ?: DefaultProfiles.presets().first().id
     }
 
     val settingsFlow: Flow<GlobalSettings> = context.bedrockDataStore.data.map { prefs ->

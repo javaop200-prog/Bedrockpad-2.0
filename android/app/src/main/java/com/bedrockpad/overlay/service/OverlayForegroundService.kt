@@ -6,21 +6,29 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.util.SparseArray
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -39,7 +47,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -160,6 +167,11 @@ class OverlayForegroundService : LifecycleService() {
         val params: WindowManager.LayoutParams
     )
 
+    private data class AttachedPlainWindow(
+        val view: View,
+        val params: WindowManager.LayoutParams
+    )
+
     private data class TouchClusterWindow(
         val leftPx: Float,
         val topPx: Float,
@@ -168,16 +180,21 @@ class OverlayForegroundService : LifecycleService() {
         val buttons: List<ControlButtonData>
     )
 
+    private lateinit var overlayUiContext: Context
     private lateinit var windowManager: WindowManager
     private lateinit var repository: ProfileRepository
     private lateinit var injector: InputInjector
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val scopeExceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
 
-    private val playClusterWindows = mutableListOf<AttachedComposeWindow>()
+    @Volatile
+    private var isServiceAlive = false
+
+    private val playClusterWindows = mutableListOf<AttachedPlainWindow>()
     private var editorOverlayWindow: AttachedComposeWindow? = null
-    private var cursorPointerWindow: AttachedComposeWindow? = null
+    private var cursorPointerWindow: AttachedPlainWindow? = null
     private var cursorTrackpadWindow: AttachedComposeWindow? = null
     private var menuChipWindow: AttachedComposeWindow? = null
 
@@ -201,6 +218,7 @@ class OverlayForegroundService : LifecycleService() {
     private val joystickWasdStates = mutableStateMapOf<String, WasdDirectionState>()
     private var lastPlayLayoutSignature: String? = null
     private var saveProfileJob: Job? = null
+    private var pendingBringMenuToFront = false
 
     private data class WasdDirectionState(
         val w: Boolean = false,
@@ -211,12 +229,21 @@ class OverlayForegroundService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        isServiceAlive = true
+        overlayUiContext = resolveOverlayUiContext()
+        windowManager = (overlayUiContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
         repository = ProfileRepository(applicationContext)
         injector = InputInjector(applicationContext)
 
-        startForeground(NOTIFICATION_ID, buildNotification())
+        if (!startForegroundCompat()) {
+            isServiceAlive = false
+            stopSelf()
+            return
+        }
+
         if (!Settings.canDrawOverlays(this)) {
+            isServiceAlive = false
             stopSelf()
             return
         }
@@ -254,7 +281,7 @@ class OverlayForegroundService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!Settings.canDrawOverlays(this)) {
+        if (!startForegroundCompat() || !Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -263,11 +290,12 @@ class OverlayForegroundService : LifecycleService() {
             attachMenuChipWindow()
         }
         syncOverlayModeWindows()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (!isServiceAlive) return
         val updatedSize = currentScreenSize()
         if (updatedSize != screenSizeState) {
             screenSizeState = updatedSize
@@ -280,31 +308,75 @@ class OverlayForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        isServiceAlive = false
+        mainHandler.removeCallbacksAndMessages(null)
         saveProfileJob?.cancel()
         releaseAllActiveKeys()
         detachAllWindows()
         serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent): IBinder? {
         return super.onBind(intent)
     }
 
-    private fun currentScreenSize(): Pair<Float, Float> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            max(1, bounds.width()).toFloat() to max(1, bounds.height()).toFloat()
+    private fun resolveOverlayUiContext(): Context {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val displayContext = if (display != null) {
+            runCatching { createDisplayContext(display) }.getOrElse { this }
         } else {
-            val pt = Point()
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.getRealSize(pt)
-            max(1, pt.x).toFloat() to max(1, pt.y).toFloat()
+            this
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                displayContext.createWindowContext(
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    null
+                )
+            }.getOrElse { displayContext }
+        } else {
+            displayContext
         }
     }
 
+    private fun startForegroundCompat(): Boolean {
+        val notification = runCatching { buildNotification() }.getOrNull() ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun currentScreenSize(): Pair<Float, Float> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = runCatching { windowManager.currentWindowMetrics.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width().toFloat() to bounds.height().toFloat()
+            }
+        }
+        val dm = overlayUiContext.resources.displayMetrics
+        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+            return dm.widthPixels.toFloat() to dm.heightPixels.toFloat()
+        }
+        val pt = Point()
+        @Suppress("DEPRECATION")
+        runCatching { windowManager.defaultDisplay?.getRealSize(pt) }
+        return max(1, pt.x).toFloat() to max(1, pt.y).toFloat()
+    }
+
     private fun attachMenuChipWindow() {
-        menuChipWindow?.let { detachWindow(it) }
+        if (!isServiceAlive || !Settings.canDrawOverlays(this)) return
+        menuChipWindow?.let { detachComposeWindow(it) }
         menuChipWindow = null
 
         val params = WindowManager.LayoutParams(
@@ -326,7 +398,7 @@ class OverlayForegroundService : LifecycleService() {
         }
 
         val owner = OverlayViewTreeOwner().apply { attachAndResume() }
-        val menuView = ComposeView(this).apply {
+        val menuView = ComposeView(overlayUiContext).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -345,12 +417,19 @@ class OverlayForegroundService : LifecycleService() {
         }
     }
 
-    private fun bringMenuToFront() {
-        attachMenuChipWindow()
+    private fun scheduleBringMenuToFront() {
+        if (pendingBringMenuToFront || !isServiceAlive) return
+        pendingBringMenuToFront = true
+        mainHandler.post {
+            pendingBringMenuToFront = false
+            if (isServiceAlive && Settings.canDrawOverlays(this)) {
+                attachMenuChipWindow()
+            }
+        }
     }
 
     private fun syncOverlayModeWindows() {
-        if (!Settings.canDrawOverlays(this)) return
+        if (!isServiceAlive || !Settings.canDrawOverlays(this)) return
         val profile = activeProfileState
 
         if (isEditMode) {
@@ -358,7 +437,7 @@ class OverlayForegroundService : LifecycleService() {
             detachVirtualCursorWindows()
             if (editorOverlayWindow == null && profile != null) {
                 attachEditorOverlayWindow()
-                bringMenuToFront()
+                scheduleBringMenuToFront()
             }
             return
         }
@@ -393,7 +472,7 @@ class OverlayForegroundService : LifecycleService() {
         }
 
         val owner = OverlayViewTreeOwner().apply { attachAndResume() }
-        val editorView = ComposeView(this).apply {
+        val editorView = ComposeView(overlayUiContext).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -414,7 +493,7 @@ class OverlayForegroundService : LifecycleService() {
 
     private fun rebuildPlayClusterWindows(profile: ControlProfile) {
         val (screenW, screenH) = screenSizeState
-        val densityScale = resources.displayMetrics.density
+        val densityScale = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
         val signature = buildString {
             append(profile.id).append('|')
             append(screenW.roundToInt()).append('x').append(screenH.roundToInt()).append('|')
@@ -435,12 +514,17 @@ class OverlayForegroundService : LifecycleService() {
         val clusters = computeTouchClusters(profile.buttons, screenW, screenH, densityScale)
 
         clusters.forEach { cluster ->
-            val leftInt = cluster.leftPx.coerceIn(0f, max(0f, screenW - 1f)).roundToInt()
-            val topInt = cluster.topPx.coerceIn(0f, max(0f, screenH - 1f)).roundToInt()
+            val rawLeft = if (cluster.leftPx.isFinite()) cluster.leftPx else 0f
+            val rawTop = if (cluster.topPx.isFinite()) cluster.topPx else 0f
+            val rawRight = if (cluster.rightPx.isFinite()) cluster.rightPx else (rawLeft + 48f * densityScale)
+            val rawBottom = if (cluster.bottomPx.isFinite()) cluster.bottomPx else (rawTop + 48f * densityScale)
+
+            val leftInt = rawLeft.coerceIn(0f, max(0f, screenW - 1f)).roundToInt()
+            val topInt = rawTop.coerceIn(0f, max(0f, screenH - 1f)).roundToInt()
             val leftPx = leftInt.toFloat()
             val topPx = topInt.toFloat()
-            val widthPx = max(1, (cluster.rightPx - leftPx).roundToInt())
-            val heightPx = max(1, (cluster.bottomPx - topPx).roundToInt())
+            val widthPx = max(1, (rawRight - leftPx).roundToInt())
+            val heightPx = max(1, (rawBottom - topPx).roundToInt())
 
             val params = WindowManager.LayoutParams(
                 widthPx,
@@ -462,27 +546,8 @@ class OverlayForegroundService : LifecycleService() {
                 }
             }
 
-            val owner = OverlayViewTreeOwner().apply { attachAndResume() }
-            val composeView = ComposeView(this).apply {
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setViewTreeLifecycleOwner(owner)
-                setViewTreeSavedStateRegistryOwner(owner)
-                setViewTreeViewModelStoreOwner(owner)
-                setContent {
-                    BedrockPadTheme {
-                        PlayClusterButtonsLayer(
-                            buttons = cluster.buttons,
-                            clusterLeftPx = leftPx,
-                            clusterTopPx = topPx,
-                            screenW = screenW,
-                            screenH = screenH
-                        )
-                    }
-                }
-            }
-
-            val touchOverlay = ClusterTouchOverlayView(
-                context = this,
+            val clusterView = ClusterCanvasTouchView(
+                context = overlayUiContext,
                 clusterButtons = cluster.buttons,
                 clusterLeftPx = leftPx,
                 clusterTopPx = topPx,
@@ -491,43 +556,28 @@ class OverlayForegroundService : LifecycleService() {
                 densityScale = densityScale
             )
 
-            val container = FrameLayout(this).apply {
-                addView(
-                    composeView,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-                addView(
-                    touchOverlay,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-            }
-
-            val added = runCatching { windowManager.addView(container, params) }.isSuccess
-            if (added) {
-                playClusterWindows.add(AttachedComposeWindow(container, owner, params))
-            } else {
-                owner.destroy()
+            if (runCatching { windowManager.addView(clusterView, params) }.isSuccess) {
+                playClusterWindows.add(AttachedPlainWindow(clusterView, params))
             }
         }
-        bringMenuToFront()
+        scheduleBringMenuToFront()
+    }
+
+    private fun invalidatePlayClusterViews() {
+        playClusterWindows.forEach { it.view.invalidate() }
     }
 
     private fun syncVirtualCursorWindows() {
-        if (!isVirtualCursorEnabled || isEditMode || !isHudVisible) {
+        if (!isServiceAlive || !isVirtualCursorEnabled || isEditMode || !isHudVisible) {
             detachVirtualCursorWindows()
             return
         }
 
+        val density = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
         if (cursorPointerWindow == null) {
-            val sizePx = (settingsState.virtualCursorSizeDp * resources.displayMetrics.density)
+            val sizePx = (settingsState.virtualCursorSizeDp * density)
                 .roundToInt()
-                .coerceAtLeast(16)
+                .coerceIn(16, 96)
             val pointerParams = WindowManager.LayoutParams(
                 sizePx,
                 sizePx,
@@ -542,32 +592,20 @@ class OverlayForegroundService : LifecycleService() {
                 x = (virtualCursorPos.x - sizePx / 2f).roundToInt()
                 y = (virtualCursorPos.y - sizePx / 2f).roundToInt()
             }
-            val owner = OverlayViewTreeOwner().apply { attachAndResume() }
-            val pointerView = ComposeView(this).apply {
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setViewTreeLifecycleOwner(owner)
-                setViewTreeSavedStateRegistryOwner(owner)
-                setViewTreeViewModelStoreOwner(owner)
-                setContent {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape)
-                            .background(ComposeColor(0xD8F8FAFC))
-                            .border(2.dp, ComposeColor(0xFF0F172A), CircleShape)
-                    )
+            val pointerView = View(overlayUiContext).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0xD8F8FAFC.toInt())
+                    setStroke((2f * density).roundToInt().coerceAtLeast(1), 0xFF0F172A.toInt())
                 }
             }
             if (runCatching { windowManager.addView(pointerView, pointerParams) }.isSuccess) {
-                cursorPointerWindow = AttachedComposeWindow(pointerView, owner, pointerParams)
-            } else {
-                owner.destroy()
+                cursorPointerWindow = AttachedPlainWindow(pointerView, pointerParams)
             }
         }
 
         if (cursorTrackpadWindow == null) {
             val (screenW, screenH) = screenSizeState
-            val density = resources.displayMetrics.density
             val padW = (176f * density).roundToInt()
             val padH = (120f * density).roundToInt()
             val padParams = WindowManager.LayoutParams(
@@ -585,7 +623,7 @@ class OverlayForegroundService : LifecycleService() {
                 y = (screenH - padH - 72f * density).roundToInt().coerceAtLeast(0)
             }
             val owner = OverlayViewTreeOwner().apply { attachAndResume() }
-            val padView = ComposeView(this).apply {
+            val padView = ComposeView(overlayUiContext).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setViewTreeLifecycleOwner(owner)
                 setViewTreeSavedStateRegistryOwner(owner)
@@ -642,26 +680,32 @@ class OverlayForegroundService : LifecycleService() {
         runCatching { windowManager.updateViewLayout(win.view, win.params) }
     }
 
-    private fun detachWindow(entry: AttachedComposeWindow) {
-        runCatching { windowManager.removeView(entry.view) }
+    private fun detachComposeWindow(entry: AttachedComposeWindow) {
+        runCatching { windowManager.removeViewImmediate(entry.view) }
+            .onFailure { runCatching { windowManager.removeView(entry.view) } }
         entry.owner.destroy()
+    }
+
+    private fun detachPlainWindow(entry: AttachedPlainWindow) {
+        runCatching { windowManager.removeViewImmediate(entry.view) }
+            .onFailure { runCatching { windowManager.removeView(entry.view) } }
     }
 
     private fun detachPlayClusterWindows() {
         lastPlayLayoutSignature = null
-        playClusterWindows.forEach { detachWindow(it) }
+        playClusterWindows.forEach { detachPlainWindow(it) }
         playClusterWindows.clear()
     }
 
     private fun detachEditorOverlayWindow() {
-        editorOverlayWindow?.let { detachWindow(it) }
+        editorOverlayWindow?.let { detachComposeWindow(it) }
         editorOverlayWindow = null
     }
 
     private fun detachVirtualCursorWindows() {
-        cursorPointerWindow?.let { detachWindow(it) }
+        cursorPointerWindow?.let { detachPlainWindow(it) }
         cursorPointerWindow = null
-        cursorTrackpadWindow?.let { detachWindow(it) }
+        cursorTrackpadWindow?.let { detachComposeWindow(it) }
         cursorTrackpadWindow = null
     }
 
@@ -669,7 +713,7 @@ class OverlayForegroundService : LifecycleService() {
         detachPlayClusterWindows()
         detachEditorOverlayWindow()
         detachVirtualCursorWindows()
-        menuChipWindow?.let { detachWindow(it) }
+        menuChipWindow?.let { detachComposeWindow(it) }
         menuChipWindow = null
     }
 
@@ -680,7 +724,7 @@ class OverlayForegroundService : LifecycleService() {
         densityScale: Float,
         adjacencyGapDp: Float = 28f
     ): List<TouchClusterWindow> {
-        if (buttons.isEmpty()) return emptyList()
+        if (buttons.isEmpty() || screenW <= 0f || screenH <= 0f) return emptyList()
         val gapPx = adjacencyGapDp * densityScale
 
         data class RectBox(
@@ -692,14 +736,18 @@ class OverlayForegroundService : LifecycleService() {
         )
 
         val boxes = buttons.map { btn ->
-            val left = btn.xFraction * screenW
-            val top = btn.yFraction * screenH
+            val xFrac = if (btn.xFraction.isFinite()) btn.xFraction.coerceIn(0f, 0.98f) else 0.5f
+            val yFrac = if (btn.yFraction.isFinite()) btn.yFraction.coerceIn(0f, 0.98f) else 0.5f
+            val wDp = if (btn.widthDp.isFinite()) btn.widthDp.coerceIn(24f, 220f) else 58f
+            val hDp = if (btn.heightDp.isFinite()) btn.heightDp.coerceIn(24f, 220f) else 56f
+            val left = xFrac * screenW
+            val top = yFrac * screenH
             RectBox(
                 btn = btn,
                 left = left,
                 top = top,
-                right = left + btn.widthDp * densityScale,
-                bottom = top + btn.heightDp * densityScale
+                right = left + wDp * densityScale,
+                bottom = top + hDp * densityScale
             )
         }
 
@@ -814,6 +862,7 @@ class OverlayForegroundService : LifecycleService() {
                         onClick = {
                             isVirtualCursorEnabled = !isVirtualCursorEnabled
                             syncVirtualCursorWindows()
+                            invalidatePlayClusterViews()
                         },
                         modifier = Modifier.size(34.dp)
                     ) {
@@ -846,8 +895,6 @@ class OverlayForegroundService : LifecycleService() {
                 }
             }
 
-            // Inline profile & menu drawer inside the same TYPE_APPLICATION_OVERLAY window
-            // (avoids PopupWindow / DropdownMenu BadTokenException inside a Service).
             AnimatedVisibility(visible = menuExpanded) {
                 Surface(
                     color = ComposeColor(0xEE131720),
@@ -894,29 +941,6 @@ class OverlayForegroundService : LifecycleService() {
                         )
                     }
                 }
-            }
-        }
-    }
-
-    @Composable
-    private fun PlayClusterButtonsLayer(
-        buttons: List<ControlButtonData>,
-        clusterLeftPx: Float,
-        clusterTopPx: Float,
-        screenW: Float,
-        screenH: Float
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            buttons.forEach { btn ->
-                val relX = (btn.xFraction * screenW - clusterLeftPx).roundToInt()
-                val relY = (btn.yFraction * screenH - clusterTopPx).roundToInt()
-                val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true
-                RenderButtonTile(
-                    btn = btn,
-                    isPressed = isPressed,
-                    isSelected = false,
-                    modifier = Modifier.offset { IntOffset(relX, relY) }
-                )
             }
         }
     }
@@ -982,10 +1006,12 @@ class OverlayForegroundService : LifecycleService() {
                                         (rawY / gridPx).roundToInt() * gridPx
                                     } else rawY
 
+                                    val safeW = max(1f, screenW)
+                                    val safeH = max(1f, screenH)
                                     updateButtonInActiveProfile(btn.id) {
                                         it.copy(
-                                            xFraction = snappedX / screenW,
-                                            yFraction = snappedY / screenH
+                                            xFraction = snappedX / safeW,
+                                            yFraction = snappedY / safeH
                                         )
                                     }
                                 }
@@ -1068,7 +1094,11 @@ class OverlayForegroundService : LifecycleService() {
         }
     }
 
-    private inner class ClusterTouchOverlayView(
+    /**
+     * Lightweight native Canvas + multi-touch View for Play Mode clusters.
+     * Avoids spawning multiple ComposeView Recomposer trees inside WindowManager overlays.
+     */
+    private inner class ClusterCanvasTouchView(
         context: Context,
         private val clusterButtons: List<ControlButtonData>,
         private val clusterLeftPx: Float,
@@ -1077,12 +1107,89 @@ class OverlayForegroundService : LifecycleService() {
         private val screenH: Float,
         private val densityScale: Float
     ) : View(context) {
+
         private val pointerMap = SparseArray<PointerTrack>()
+        private val rectTmp = RectF()
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = 12f * densityScale
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xE0D1D5DB.toInt()
+        }
+
+        private fun applyAlpha(rgbColor: Int, alphaFrac: Float): Int {
+            val alpha = (alphaFrac.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+            return (rgbColor and 0x00FFFFFF) or (alpha shl 24)
+        }
+
+        override fun onDraw(canvas: AndroidCanvas) {
+            super.onDraw(canvas)
+            for (btn in clusterButtons) {
+                val left = btn.xFraction * screenW - clusterLeftPx
+                val top = btn.yFraction * screenH - clusterTopPx
+                val widthPx = btn.widthDp * densityScale
+                val heightPx = btn.heightDp * densityScale
+                rectTmp.set(left, top, left + widthPx, top + heightPx)
+
+                val isJoystick = btn.actionType == ActionType.JOYSTICK
+                val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true
+                val baseRgb = runCatching { Color.parseColor(btn.bgColorHex) }.getOrDefault(0xFF22252A.toInt())
+                val strokeRgb = runCatching { Color.parseColor(btn.strokeColorHex) }.getOrDefault(0xFF525866.toInt())
+
+                fillPaint.color = if (isPressed && !isJoystick) {
+                    0x48FFFFFF
+                } else {
+                    applyAlpha(baseRgb, btn.bgOpacity)
+                }
+
+                strokePaint.color = applyAlpha(strokeRgb, 0.55f)
+                strokePaint.strokeWidth = max(1f, btn.strokeWidthDp * densityScale)
+
+                if (isJoystick) {
+                    val cx = rectTmp.centerX()
+                    val cy = rectTmp.centerY()
+                    val radius = min(widthPx, heightPx) / 2f
+                    canvas.drawCircle(cx, cy, radius, fillPaint)
+                    canvas.drawCircle(cx, cy, radius, strokePaint)
+
+                    val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
+                    val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
+                    canvas.drawCircle(cx + knobOffset.x, cy + knobOffset.y, knobRadius, knobPaint)
+                } else {
+                    val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
+                    canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
+                    if (btn.strokeWidthDp > 0f) {
+                        canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, strokePaint)
+                    }
+                    val displayLabel = if (btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true)) {
+                        if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
+                    } else {
+                        btn.label
+                    }
+                    val fontMetrics = textPaint.fontMetrics
+                    val textY = rectTmp.centerY() - (fontMetrics.ascent + fontMetrics.descent) / 2f
+                    canvas.drawText(displayLabel, rectTmp.centerX(), textY, textPaint)
+                }
+            }
+        }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.pointerCount <= 0) return false
             val swipeThresholdPx = settingsState.swipeThresholdDp * densityScale
             val actionMasked = event.actionMasked
             val actionIndex = event.actionIndex
+            if (actionIndex < 0 || actionIndex >= event.pointerCount) return false
             val pointerId = event.getPointerId(actionIndex)
 
             when (actionMasked) {
@@ -1101,11 +1208,13 @@ class OverlayForegroundService : LifecycleService() {
                         } else {
                             triggerButtonDown(hit)
                         }
+                        invalidate()
                         return true
                     }
                     return pointerMap.size() > 0
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    var changed = false
                     for (i in 0 until event.pointerCount) {
                         val pid = event.getPointerId(i)
                         val track = pointerMap.get(pid) ?: continue
@@ -1116,6 +1225,7 @@ class OverlayForegroundService : LifecycleService() {
                         }
                         if (track.isJoystick && currentBtn != null) {
                             updateJoystickMotion(currentBtn, globalX, globalY, screenW, screenH, densityScale)
+                            changed = true
                             continue
                         }
                         val dist = hypot(globalX - track.startX, globalY - track.startY)
@@ -1129,6 +1239,7 @@ class OverlayForegroundService : LifecycleService() {
                             if (currentBtn != null && (currentBtn.swipeable || track.swipeChainActive)) {
                                 if (currentBtn.triggerMode == TriggerMode.MOMENTARY) {
                                     triggerButtonUp(currentBtn)
+                                    changed = true
                                 }
                                 track.activeButtonId = null
                             }
@@ -1144,8 +1255,10 @@ class OverlayForegroundService : LifecycleService() {
                             }
                             triggerButtonDown(nextHit)
                             track.activeButtonId = nextHit.id
+                            changed = true
                         }
                     }
+                    if (changed) invalidate()
                     return pointerMap.size() > 0
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
@@ -1155,12 +1268,14 @@ class OverlayForegroundService : LifecycleService() {
                             releaseTrack(track)
                         }
                         pointerMap.clear()
+                        invalidate()
                         return true
                     }
                     val track = pointerMap.get(pointerId)
                     if (track != null) {
                         releaseTrack(track)
                         pointerMap.remove(pointerId)
+                        invalidate()
                         return true
                     }
                     return false
@@ -1265,6 +1380,7 @@ class OverlayForegroundService : LifecycleService() {
         if (btn.actionType == ActionType.SPECIAL_CURSOR) {
             isVirtualCursorEnabled = !isVirtualCursorEnabled
             syncVirtualCursorWindows()
+            invalidatePlayClusterViews()
             return
         }
         if (btn.triggerMode == TriggerMode.TOGGLE) {
@@ -1368,6 +1484,7 @@ class OverlayForegroundService : LifecycleService() {
         }
         toggleLatchedIds.clear()
         joystickWasdStates.keys.toList().forEach { id -> releaseJoystick(id) }
+        invalidatePlayClusterViews()
     }
 
     private fun cloneButtonInActiveProfile(source: ControlButtonData) {
@@ -1513,7 +1630,7 @@ class OverlayForegroundService : LifecycleService() {
     private fun buildNotification(): Notification {
         val channelId = "bedrockpad_overlay_channel"
         val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
             val channel = NotificationChannel(
                 channelId,
                 "BedrockPad Overlay",
@@ -1522,17 +1639,18 @@ class OverlayForegroundService : LifecycleService() {
             nm.createNotificationChannel(channel)
         }
 
+        val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
+            pendingFlags
         )
         val stopIntent = PendingIntent.getService(
             this,
             1,
             Intent(this, OverlayForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
+            pendingFlags
         )
 
         return NotificationCompat.Builder(this, channelId)
