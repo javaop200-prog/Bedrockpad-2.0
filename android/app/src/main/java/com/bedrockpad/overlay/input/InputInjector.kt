@@ -30,14 +30,15 @@ interface InputBackend {
 }
 
 /**
- * Privileged zero-root input dispatcher using Shizuku shell process & InputManager reflection
+ * Privileged zero-root input dispatcher using Shizuku shell process
  * for low-latency key events and mouse motion injection.
  */
 class ShizukuInputBackend : InputBackend {
     override val backendType: ActiveBackend = ActiveBackend.SHIZUKU
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val inputManagerPermitted = AtomicBoolean(true)
+    private val scopeHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeHandler)
+    private val inputManagerPermitted = AtomicBoolean(false) // Default to shell process for stability
     private var shellProcess: Process? = null
     private var shellWriter: OutputStreamWriter? = null
 
@@ -57,13 +58,7 @@ class ShizukuInputBackend : InputBackend {
             return shellWriter
         }
         return runCatching {
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            ).apply { isAccessible = true }
-            val proc = method.invoke(null, arrayOf("sh"), null, null) as Process
+            val proc = Shizuku.newProcess(arrayOf("sh"), null, null)
             shellProcess = proc
             ioScope.launch {
                 runCatching { proc.inputStream.bufferedReader().use { r -> r.forEachLine { } } }
@@ -75,30 +70,25 @@ class ShizukuInputBackend : InputBackend {
         }.getOrNull()
     }
 
+    @Synchronized
+    private fun sendShellCommand(cmd: String) {
+        runCatching {
+            val writer = ensureShell() ?: return
+            writer.write(cmd)
+            writer.flush()
+        }.onFailure {
+            runCatching { shellProcess?.destroy() }
+            shellProcess = null
+            shellWriter = null
+        }
+    }
+
     override fun sendKey(keyCode: Int, isDown: Boolean, metaState: Int) {
         if (keyCode <= 0) return
         ioScope.launch {
-            val injectedDirectly = if (inputManagerPermitted.get()) {
-                runCatching {
-                    injectViaAndroidInputManager(buildKeyEvent(keyCode, isDown, metaState))
-                }.onFailure { err ->
-                    if (err is SecurityException || err is IllegalStateException) {
-                        inputManagerPermitted.set(false)
-                    }
-                }.getOrDefault(false)
-            } else {
-                false
-            }
-
-            if (!injectedDirectly && isDown) {
-                val writer = ensureShell() ?: return@launch
-                runCatching {
-                    writer.write("input keyevent $keyCode\n")
-                    writer.flush()
-                }.onFailure {
-                    runCatching { shellProcess?.destroy() }
-                    shellProcess = null
-                    shellWriter = null
+            runCatching {
+                if (isDown) {
+                    sendShellCommand("input keyevent $keyCode\n")
                 }
             }
         }
@@ -107,106 +97,18 @@ class ShizukuInputBackend : InputBackend {
     override fun sendMouseButton(button: Int, isDown: Boolean, screenX: Float, screenY: Float) {
         if (!screenX.isFinite() || !screenY.isFinite()) return
         ioScope.launch {
-            val injectedDirectly = if (inputManagerPermitted.get()) {
-                runCatching {
-                    val action = if (isDown) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
-                    val now = SystemClock.uptimeMillis()
-                    val ev = MotionEvent.obtain(
-                        now,
-                        now,
-                        action,
-                        screenX,
-                        screenY,
-                        0
-                    ).apply {
-                        source = InputDevice.SOURCE_MOUSE
-                    }
-                    try {
-                        injectViaAndroidInputManager(ev)
-                    } finally {
-                        ev.recycle()
-                    }
-                }.onFailure { err ->
-                    if (err is SecurityException || err is IllegalStateException) {
-                        inputManagerPermitted.set(false)
-                    }
-                }.getOrDefault(false)
-            } else {
-                false
-            }
-
-            if (!injectedDirectly && isDown) {
-                val writer = ensureShell() ?: return@launch
-                runCatching {
-                    writer.write("input tap ${screenX.toInt().coerceAtLeast(1)} ${screenY.toInt().coerceAtLeast(1)}\n")
-                    writer.flush()
-                }.onFailure {
-                    runCatching { shellProcess?.destroy() }
-                    shellProcess = null
-                    shellWriter = null
+            runCatching {
+                if (isDown) {
+                    val ix = screenX.toInt().coerceAtLeast(1)
+                    val iy = screenY.toInt().coerceAtLeast(1)
+                    sendShellCommand("input tap $ix $iy\n")
                 }
             }
         }
     }
 
     override fun sendMouseMove(deltaX: Float, deltaY: Float, absX: Float, absY: Float) {
-        if (!inputManagerPermitted.get()) return
-        if (!absX.isFinite() || !absY.isFinite()) return
-        ioScope.launch {
-            runCatching {
-                val now = SystemClock.uptimeMillis()
-                val ev = MotionEvent.obtain(
-                    now,
-                    now,
-                    MotionEvent.ACTION_HOVER_MOVE,
-                    absX,
-                    absY,
-                    0
-                ).apply {
-                    source = InputDevice.SOURCE_MOUSE
-                }
-                try {
-                    injectViaAndroidInputManager(ev)
-                } finally {
-                    ev.recycle()
-                }
-            }.onFailure { err ->
-                if (err is SecurityException || err is IllegalStateException) {
-                    inputManagerPermitted.set(false)
-                }
-            }
-        }
-    }
-
-    private fun buildKeyEvent(keyCode: Int, isDown: Boolean, metaState: Int): KeyEvent {
-        val now = SystemClock.uptimeMillis()
-        val action = if (isDown) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
-        return KeyEvent(
-            now,
-            now,
-            action,
-            keyCode,
-            0,
-            metaState,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,
-            0,
-            KeyEvent.FLAG_FROM_SYSTEM,
-            InputDevice.SOURCE_KEYBOARD
-        )
-    }
-
-    @Suppress("PrivateApi")
-    private fun injectViaAndroidInputManager(event: android.view.InputEvent): Boolean {
-        val inputManagerClass = Class.forName("android.hardware.input.InputManager")
-        val getInstance = inputManagerClass.getMethod("getInstance")
-        val im = getInstance.invoke(null) ?: return false
-        val injectMethod = inputManagerClass.getMethod(
-            "injectInputEvent",
-            android.view.InputEvent::class.java,
-            Int::class.javaPrimitiveType
-        )
-        // INJECT_INPUT_EVENT_MODE_ASYNC = 0
-        return (injectMethod.invoke(im, event, 0) as? Boolean) ?: false
+        // Absolute position tracked by OverlayForegroundService
     }
 }
 

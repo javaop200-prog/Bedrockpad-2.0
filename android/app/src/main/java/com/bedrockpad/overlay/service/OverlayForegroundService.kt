@@ -216,12 +216,12 @@ class OverlayForegroundService : LifecycleService() {
     private var menuExpanded by mutableStateOf(false)
     private var virtualCursorPos by mutableStateOf(Offset(640f, 360f))
 
-    // Active multi-touch pressed state keyed by button ID
-    private val activePressedIds = mutableStateMapOf<String, Boolean>()
-    private val toggleLatchedIds = mutableStateMapOf<String, Boolean>()
-    private val activeMacroJobs = mutableMapOf<String, Job>()
-    private val joystickOffsets = mutableStateMapOf<String, Offset>()
-    private val joystickWasdStates = mutableStateMapOf<String, WasdDirectionState>()
+    // Active multi-touch pressed state keyed by button ID - thread-safe ConcurrentHashMap to prevent Compose snapshot crashes
+    private val activePressedIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val toggleLatchedIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val activeMacroJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val joystickOffsets = java.util.concurrent.ConcurrentHashMap<String, Offset>()
+    private val joystickWasdStates = java.util.concurrent.ConcurrentHashMap<String, WasdDirectionState>()
     private var lastPlayLayoutSignature: String? = null
     private var saveProfileJob: Job? = null
     private var pendingBringMenuToFront = false
@@ -1437,13 +1437,15 @@ class OverlayForegroundService : LifecycleService() {
                     if (isJoystick) {
                         val cx = rectTmp.centerX()
                         val cy = rectTmp.centerY()
-                        val radius = min(widthPx, heightPx) / 2f
+                        val radius = (min(widthPx, heightPx) / 2f).coerceAtLeast(8f)
                         canvas.drawCircle(cx, cy, radius, fillPaint)
                         canvas.drawCircle(cx, cy, radius, strokePaint)
 
                         val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
                         val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
-                        canvas.drawCircle(cx + knobOffset.x, cy + knobOffset.y, knobRadius, knobPaint)
+                        val kx = if (knobOffset.x.isFinite()) knobOffset.x else 0f
+                        val ky = if (knobOffset.y.isFinite()) knobOffset.y else 0f
+                        canvas.drawCircle(cx + kx, cy + ky, knobRadius, knobPaint)
                     } else {
                         val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
                         canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
@@ -1465,10 +1467,9 @@ class OverlayForegroundService : LifecycleService() {
 
         override fun onDetachedFromWindow() {
             runCatching {
-                for (i in 0 until pointerMap.size()) {
-                    releaseTrack(pointerMap.valueAt(i))
-                }
+                val tracks = (0 until pointerMap.size()).mapNotNull { pointerMap.valueAt(it) }
                 pointerMap.clear()
+                tracks.forEach { releaseTrack(it) }
             }
             super.onDetachedFromWindow()
         }
@@ -1477,11 +1478,13 @@ class OverlayForegroundService : LifecycleService() {
             return runCatching {
                 if (event.pointerCount <= 0) return false
                 val swipeMaster = settingsState.swipeableEnabled
-                val swipeThresholdPx = settingsState.swipeThresholdDp * densityScale
+                val swipeThresholdPx = (settingsState.swipeThresholdDp * densityScale).coerceAtLeast(4f)
                 val actionMasked = event.actionMasked
                 val actionIndex = event.actionIndex
-                if (actionIndex < 0 || actionIndex >= event.pointerCount) return false
-                val pointerId = event.getPointerId(actionIndex)
+                if (actionMasked != MotionEvent.ACTION_MOVE && (actionIndex < 0 || actionIndex >= event.pointerCount)) {
+                    return false
+                }
+                val pointerId = if (actionMasked != MotionEvent.ACTION_MOVE) event.getPointerId(actionIndex) else -1
 
                 when (actionMasked) {
                     MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1621,23 +1624,24 @@ class OverlayForegroundService : LifecycleService() {
         screenH: Float,
         densityScale: Float
     ) {
+        if (!pointerX.isFinite() || !pointerY.isFinite() || screenW <= 0f || screenH <= 0f) return
         val left = btn.xFraction * screenW
         val top = btn.yFraction * screenH
-        val widthPx = btn.widthDp * densityScale
-        val heightPx = btn.heightDp * densityScale
+        val widthPx = (btn.widthDp * densityScale).coerceAtLeast(24f)
+        val heightPx = (btn.heightDp * densityScale).coerceAtLeast(24f)
         val centerX = left + widthPx / 2f
         val centerY = top + heightPx / 2f
-        val maxRadius = (minOf(widthPx, heightPx) / 2f) * 0.65f
+        val maxRadius = ((minOf(widthPx, heightPx) / 2f) * 0.65f).coerceAtLeast(12f)
         val rawDx = pointerX - centerX
         val rawDy = pointerY - centerY
         val distance = hypot(rawDx, rawDy)
         val clampedScale = if (distance > maxRadius && distance > 0f) maxRadius / distance else 1f
-        val knobX = rawDx * clampedScale
-        val knobY = rawDy * clampedScale
+        val knobX = if ((rawDx * clampedScale).isFinite()) rawDx * clampedScale else 0f
+        val knobY = if ((rawDy * clampedScale).isFinite()) rawDy * clampedScale else 0f
         joystickOffsets[btn.id] = Offset(knobX, knobY)
 
-        val normX = if (maxRadius > 0f) knobX / maxRadius else 0f
-        val normY = if (maxRadius > 0f) knobY / maxRadius else 0f
+        val normX = (knobX / maxRadius).coerceIn(-1f, 1f)
+        val normY = (knobY / maxRadius).coerceIn(-1f, 1f)
         val deadzone = 0.25f
         val next = WasdDirectionState(
             w = normY <= -deadzone,
