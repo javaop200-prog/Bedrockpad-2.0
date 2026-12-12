@@ -1,0 +1,1367 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Copy,
+  Download,
+  Edit3,
+  Eye,
+  EyeOff,
+  Grid,
+  Keyboard,
+  Lock,
+  MousePointer2,
+  Plus,
+  Settings,
+  Trash2,
+  Unlock,
+  Zap,
+} from 'lucide-react';
+import { KEY_CODE_CATALOG, MACRO_TEMPLATES } from '../data/presets';
+import {
+  ControlButtonData,
+  ControlProfile,
+  GlobalSettings,
+  InjectedEventLog,
+  InputBackendMode,
+  MacroStep,
+  MacroStepAction,
+  PermissionChecklistState,
+} from '../types/controls';
+import {
+  buildMacroExecutionTimeline,
+  clampButtonPosition,
+  cloneButtonInList,
+  computeVirtualCursorDelta,
+  hitTestButton,
+  resolveJoystickWasd,
+  resolveSwipeTransition,
+} from '../utils/layoutEngine';
+
+interface OverlayStudioViewProps {
+  profiles: ControlProfile[];
+  activeProfile: ControlProfile;
+  settings: GlobalSettings;
+  permissions: PermissionChecklistState;
+  onSelectProfile: (id: string) => void;
+  onUpdateProfile: (updated: ControlProfile) => void;
+  onUpdateSettings: (next: GlobalSettings) => void;
+  onExportJson: (profile: ControlProfile) => void;
+}
+
+const CANVAS_W = 920;
+const CANVAS_H = 518;
+
+export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
+  profiles,
+  activeProfile,
+  settings,
+  permissions,
+  onSelectProfile,
+  onUpdateProfile,
+  onUpdateSettings,
+  onExportJson,
+}) => {
+  const [isEditMode, setIsEditMode] = useState(false);
+  const [isHudVisible, setIsHudVisible] = useState(true);
+  const [isVirtualCursorOn, setIsVirtualCursorOn] = useState(false);
+  const [isOnScreenKeyboardOn, setIsOnScreenKeyboardOn] = useState(false);
+  const [imeInputText, setImeInputText] = useState('/gamemode creative');
+  const [selectedButtonId, setSelectedButtonId] = useState<string | null>(
+    activeProfile.buttons[0]?.id ?? null
+  );
+  const [pressedIds, setPressedIds] = useState<Record<string, boolean>>({});
+  const [latchedIds, setLatchedIds] = useState<Record<string, boolean>>({});
+  const [activeHotbarSlot, setActiveHotbarSlot] = useState<number>(1);
+  const [virtualCursorPos, setVirtualCursorPos] = useState({ x: CANVAS_W / 2, y: CANVAS_H / 2 });
+  const [joystickKnobs, setJoystickKnobs] = useState<Record<string, { xPct: number; yPct: number }>>({});
+  const [eventLogs, setEventLogs] = useState<InjectedEventLog[]>([]);
+
+  const joystickWasdRef = useRef<Record<string, { w: boolean; a: boolean; s: boolean; d: boolean }>>({});
+  const macroTimersRef = useRef<number[]>([]);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    mode: 'edit-drag' | 'play-swipe' | 'cursor-move' | 'joystick-move';
+    buttonId?: string;
+    startClientX: number;
+    startClientY: number;
+    origXPx?: number;
+    origYPx?: number;
+    lastClientX?: number;
+    lastClientY?: number;
+    activeSwipeButtonId?: string | null;
+    swipeChainActive?: boolean;
+  } | null>(null);
+
+  const activeBackend: InputBackendMode =
+    settings.preferShizuku && permissions.shizukuRunning && permissions.shizukuGranted
+      ? 'shizuku'
+      : 'accessibility';
+
+  const appendLog = (
+    eventType: InjectedEventLog['eventType'],
+    code: string,
+    detail: string
+  ) => {
+    const now = new Date();
+    const ts = `${now.toTimeString().slice(0, 8)}.${String(now.getMilliseconds()).padStart(3, '0')}`;
+    const entry: InjectedEventLog = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: ts,
+      backend: activeBackend,
+      eventType,
+      code,
+      detail,
+    };
+    setEventLogs((prev) => [entry, ...prev].slice(0, 24));
+  };
+
+  const clearMacroTimers = () => {
+    macroTimersRef.current.forEach((id) => window.clearTimeout(id));
+    macroTimersRef.current = [];
+  };
+
+  useEffect(() => () => clearMacroTimers(), []);
+
+  const runMacroSequence = (btn: ControlButtonData) => {
+    clearMacroTimers();
+    const steps = btn.macroSteps ?? [];
+    const timeline = buildMacroExecutionTimeline(steps);
+    if (timeline.length === 0) {
+      appendLog('KEY_DOWN', 'MACRO_EMPTY', `${btn.label} has no steps`);
+      return;
+    }
+
+    for (const ev of timeline) {
+      const timerId = window.setTimeout(() => {
+        appendLog(
+          ev.eventType,
+          ev.keyCodeName,
+          `macro "${btn.label}" · ${ev.label} @ +${ev.atMs}ms`
+        );
+      }, ev.atMs);
+      macroTimersRef.current.push(timerId);
+    }
+  };
+
+  const dispatchButtonEvent = (btn: ControlButtonData, isDown: boolean) => {
+    if (btn.actionType === 'special_cursor') {
+      if (isDown) {
+        setIsVirtualCursorOn((v) => !v);
+      }
+      return;
+    }
+
+    if (btn.actionType === 'macro') {
+      if (isDown) {
+        runMacroSequence(btn);
+      } else if (btn.macroLoopWhileHeld) {
+        clearMacroTimers();
+      }
+      return;
+    }
+
+    if (isDown && /^[1-9]$/.test(btn.label)) {
+      setActiveHotbarSlot(Number(btn.label));
+    }
+
+    if (btn.actionType === 'mouse_button') {
+      appendLog(
+        isDown ? 'MOUSE_DOWN' : 'MOUSE_UP',
+        btn.keyCodeName,
+        `at (${Math.round(virtualCursorPos.x)}, ${Math.round(virtualCursorPos.y)})`
+      );
+      return;
+    }
+
+    appendLog(
+      isDown ? 'KEY_DOWN' : 'KEY_UP',
+      btn.keyCodeName,
+      `keyCode=${btn.keyCode} (${btn.label})`
+    );
+  };
+
+  const applyJoystickWasdDiff = (
+    buttonId: string,
+    next: { w: boolean; a: boolean; s: boolean; d: boolean }
+  ) => {
+    const prev = joystickWasdRef.current[buttonId] ?? { w: false, a: false, s: false, d: false };
+    const entries: Array<{ key: 'w' | 'a' | 's' | 'd'; code: string; kc: number }> = [
+      { key: 'w', code: 'KEYCODE_W', kc: 51 },
+      { key: 'a', code: 'KEYCODE_A', kc: 29 },
+      { key: 's', code: 'KEYCODE_S', kc: 47 },
+      { key: 'd', code: 'KEYCODE_D', kc: 32 },
+    ];
+    for (const item of entries) {
+      if (prev[item.key] !== next[item.key]) {
+        appendLog(
+          next[item.key] ? 'KEY_DOWN' : 'KEY_UP',
+          item.code,
+          `joystick ${item.key.toUpperCase()} (${next[item.key] ? 'hold' : 'release'})`
+        );
+      }
+    }
+    joystickWasdRef.current[buttonId] = next;
+  };
+
+  const updateJoystickAtCanvasCoords = (btn: ControlButtonData, canvasX: number, canvasY: number) => {
+    const centerX = btn.xFraction * CANVAS_W + btn.widthDp / 2;
+    const centerY = btn.yFraction * CANVAS_H + btn.heightDp / 2;
+    const maxRadius = (Math.min(btn.widthDp, btn.heightDp) / 2) * 0.64;
+    const res = resolveJoystickWasd(canvasX - centerX, canvasY - centerY, maxRadius, 0.25);
+
+    setJoystickKnobs((prev) => ({
+      ...prev,
+      [btn.id]: {
+        xPct: (res.knobX / btn.widthDp) * 100,
+        yPct: (res.knobY / btn.heightDp) * 100,
+      },
+    }));
+    applyJoystickWasdDiff(btn.id, { w: res.w, a: res.a, s: res.s, d: res.d });
+  };
+
+  const releaseJoystick = (buttonId: string) => {
+    setJoystickKnobs((prev) => {
+      const next = { ...prev };
+      delete next[buttonId];
+      return next;
+    });
+    applyJoystickWasdDiff(buttonId, { w: false, a: false, s: false, d: false });
+  };
+
+  // Physical keyboard test support in Play Mode
+  useEffect(() => {
+    if (isEditMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) return;
+      const upper = e.key === ' ' ? 'SPACE' : e.key.toUpperCase();
+      const match = activeProfile.buttons.find((b) => b.label.toUpperCase() === upper);
+      if (match) {
+        setPressedIds((prev) => ({ ...prev, [match.id]: true }));
+        dispatchButtonEvent(match, true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      const upper = e.key === ' ' ? 'SPACE' : e.key.toUpperCase();
+      const match = activeProfile.buttons.find((b) => b.label.toUpperCase() === upper);
+      if (match) {
+        setPressedIds((prev) => {
+          const next = { ...prev };
+          delete next[match.id];
+          return next;
+        });
+        dispatchButtonEvent(match, false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  });
+
+  const toCanvasCoords = (clientX: number, clientY: number) => {
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0, scaleX: 1, scaleY: 1 };
+    const scaleX = CANVAS_W / rect.width;
+    const scaleY = CANVAS_H / rect.height;
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
+      scaleX,
+      scaleY,
+    };
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+    const hit = hitTestButton(activeProfile.buttons, x, y, CANVAS_W, CANVAS_H);
+
+    if (isEditMode) {
+      if (hit) {
+        setSelectedButtonId(hit.id);
+        dragStateRef.current = {
+          mode: 'edit-drag',
+          buttonId: hit.id,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          origXPx: hit.xFraction * CANVAS_W,
+          origYPx: hit.yFraction * CANVAS_H,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } else {
+        setSelectedButtonId(null);
+      }
+      return;
+    }
+
+    if (hit) {
+      if (hit.actionType === 'joystick') {
+        updateJoystickAtCanvasCoords(hit, x, y);
+        dragStateRef.current = {
+          mode: 'joystick-move',
+          buttonId: hit.id,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      if (hit.triggerMode === 'toggle') {
+        const wasLatched = Boolean(latchedIds[hit.id]);
+        setLatchedIds((prev) => ({ ...prev, [hit.id]: !wasLatched }));
+        dispatchButtonEvent(hit, !wasLatched);
+        if (hit.swipeable) {
+          dragStateRef.current = {
+            mode: 'play-swipe',
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            activeSwipeButtonId: hit.id,
+            swipeChainActive: true,
+          };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
+        return;
+      }
+
+      setPressedIds((prev) => ({ ...prev, [hit.id]: true }));
+      dispatchButtonEvent(hit, true);
+      dragStateRef.current = {
+        mode: 'play-swipe',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        activeSwipeButtonId: hit.id,
+        swipeChainActive: hit.swipeable,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } else if (isVirtualCursorOn) {
+      dragStateRef.current = {
+        mode: 'cursor-move',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } else {
+      dragStateRef.current = {
+        mode: 'play-swipe',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        activeSwipeButtonId: null,
+        swipeChainActive: false,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag) return;
+
+    const { x, y, scaleX, scaleY } = toCanvasCoords(e.clientX, e.clientY);
+
+    if (drag.mode === 'edit-drag' && drag.buttonId) {
+      const targetBtn = activeProfile.buttons.find((b) => b.id === drag.buttonId);
+      if (!targetBtn) return;
+      const dx = (e.clientX - drag.startClientX) * scaleX;
+      const dy = (e.clientY - drag.startClientY) * scaleY;
+      const nextPos = clampButtonPosition(
+        (drag.origXPx ?? 0) + dx,
+        (drag.origYPx ?? 0) + dy,
+        targetBtn.widthDp,
+        targetBtn.heightDp,
+        CANVAS_W,
+        CANVAS_H,
+        settings.gridSnapEnabled,
+        settings.gridSizeDp
+      );
+      onUpdateProfile({
+        ...activeProfile,
+        buttons: activeProfile.buttons.map((b) =>
+          b.id === targetBtn.id ? { ...b, ...nextPos } : b
+        ),
+      });
+      return;
+    }
+
+    if (drag.mode === 'joystick-move' && drag.buttonId) {
+      const stick = activeProfile.buttons.find((b) => b.id === drag.buttonId);
+      if (stick) {
+        updateJoystickAtCanvasCoords(stick, x, y);
+      }
+      return;
+    }
+
+    if (drag.mode === 'play-swipe') {
+      const distDp = Math.hypot(
+        (e.clientX - drag.startClientX) * scaleX,
+        (e.clientY - drag.startClientY) * scaleY
+      );
+      const transition = resolveSwipeTransition(
+        activeProfile.buttons,
+        drag.activeSwipeButtonId ?? null,
+        x,
+        y,
+        CANVAS_W,
+        CANVAS_H,
+        distDp,
+        settings.swipeThresholdDp,
+        Boolean(drag.swipeChainActive)
+      );
+
+      if (transition.releasedButton) {
+        const rel = transition.releasedButton;
+        setPressedIds((prev) => {
+          const next = { ...prev };
+          delete next[rel.id];
+          return next;
+        });
+        dispatchButtonEvent(rel, false);
+      }
+
+      if (transition.pressedButton && transition.pressedButton.actionType !== 'joystick') {
+        const prs = transition.pressedButton;
+        if (prs.triggerMode === 'toggle') {
+          const wasLatched = Boolean(latchedIds[prs.id]);
+          setLatchedIds((prev) => ({ ...prev, [prs.id]: !wasLatched }));
+          dispatchButtonEvent(prs, !wasLatched);
+        } else {
+          setPressedIds((prev) => ({ ...prev, [prs.id]: true }));
+          dispatchButtonEvent(prs, true);
+        }
+        if (prs.swipeable) {
+          drag.swipeChainActive = true;
+        }
+      }
+
+      drag.activeSwipeButtonId = transition.nextActiveButtonId;
+      return;
+    }
+
+    if (drag.mode === 'cursor-move') {
+      const rawDx = (e.clientX - (drag.lastClientX ?? e.clientX)) * scaleX;
+      const rawDy = (e.clientY - (drag.lastClientY ?? e.clientY)) * scaleY;
+      drag.lastClientX = e.clientX;
+      drag.lastClientY = e.clientY;
+      const moved = computeVirtualCursorDelta(
+        rawDx,
+        rawDy,
+        virtualCursorPos,
+        CANVAS_W,
+        CANVAS_H,
+        settings
+      );
+      setVirtualCursorPos({ x: moved.x, y: moved.y });
+      appendLog(
+        'MOUSE_MOVE',
+        'ACTION_HOVER_MOVE',
+        `dx=${moved.scaledDx.toFixed(1)}, dy=${moved.scaledDy.toFixed(1)}`
+      );
+    }
+  };
+
+  const handleCanvasPointerUp = () => {
+    const drag = dragStateRef.current;
+    if (drag?.mode === 'joystick-move' && drag.buttonId) {
+      releaseJoystick(drag.buttonId);
+    }
+    if (drag?.mode === 'play-swipe' && drag.activeSwipeButtonId) {
+      const btn = activeProfile.buttons.find((b) => b.id === drag.activeSwipeButtonId);
+      if (btn && btn.triggerMode === 'momentary') {
+        setPressedIds((prev) => {
+          const next = { ...prev };
+          delete next[btn.id];
+          return next;
+        });
+        dispatchButtonEvent(btn, false);
+      }
+    }
+    dragStateRef.current = null;
+  };
+
+  const selectedButton = activeProfile.buttons.find((b) => b.id === selectedButtonId) ?? null;
+
+  const updateSelectedButton = (patch: Partial<ControlButtonData>) => {
+    if (!selectedButton) return;
+    onUpdateProfile({
+      ...activeProfile,
+      buttons: activeProfile.buttons.map((b) =>
+        b.id === selectedButton.id ? { ...b, ...patch } : b
+      ),
+    });
+  };
+
+  const addCustomButton = () => {
+    const id = `btn_${Date.now()}`;
+    const created: ControlButtonData = {
+      id,
+      name: 'Custom Key',
+      label: 'F3',
+      actionType: 'key',
+      keyCode: 133,
+      keyCodeName: 'KEYCODE_F3',
+      mouseButton: 0,
+      xFraction: 0.48,
+      yFraction: 0.42,
+      widthDp: 58,
+      heightDp: 56,
+      cornerRadiusDp: 2,
+      bgOpacity: 0.52,
+      bgColorHex: '#22252A',
+      strokeWidthDp: 1,
+      strokeColorHex: '#525866',
+      textColorHex: '#F8FAFC',
+      triggerMode: 'momentary',
+      swipeable: true,
+      swipeGroup: null,
+    };
+    onUpdateProfile({
+      ...activeProfile,
+      buttons: [...activeProfile.buttons, created],
+    });
+    setSelectedButtonId(id);
+    setIsEditMode(true);
+  };
+
+  const addMacroButton = () => {
+    const id = `macro_${Date.now()}`;
+    const tpl = MACRO_TEMPLATES[0];
+    const created: ControlButtonData = {
+      id,
+      name: tpl.name,
+      label: tpl.label,
+      actionType: 'macro',
+      keyCode: 0,
+      keyCodeName: 'MACRO_SEQUENCE',
+      mouseButton: 0,
+      xFraction: 0.45,
+      yFraction: 0.34,
+      widthDp: 62,
+      heightDp: 48,
+      cornerRadiusDp: 2,
+      bgOpacity: 0.52,
+      bgColorHex: '#22252A',
+      strokeWidthDp: 1,
+      strokeColorHex: '#525866',
+      textColorHex: '#F8FAFC',
+      triggerMode: 'momentary',
+      swipeable: false,
+      swipeGroup: null,
+      macroSteps: tpl.steps.map((s) => ({ ...s, id: `${s.id}_${Date.now()}` })),
+      macroLoopWhileHeld: false,
+    };
+    onUpdateProfile({
+      ...activeProfile,
+      buttons: [...activeProfile.buttons, created],
+    });
+    setSelectedButtonId(id);
+    setIsEditMode(true);
+  };
+
+  const duplicateSelectedButton = () => {
+    if (!selectedButton) return;
+    const { buttons, cloned } = cloneButtonInList(
+      activeProfile.buttons,
+      selectedButton.id,
+      CANVAS_W,
+      CANVAS_H
+    );
+    if (!cloned) return;
+    onUpdateProfile({
+      ...activeProfile,
+      buttons,
+    });
+    setSelectedButtonId(cloned.id);
+  };
+
+  const deleteSelectedButton = () => {
+    if (!selectedButton) return;
+    const remaining = activeProfile.buttons.filter((b) => b.id !== selectedButton.id);
+    onUpdateProfile({
+      ...activeProfile,
+      buttons: remaining,
+    });
+    setSelectedButtonId(remaining[0]?.id ?? null);
+  };
+
+  return (
+    <div className="mx-auto max-w-[1400px] space-y-6 px-6 py-6">
+      {/* Studio Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-xl font-bold text-slate-100">
+            Interactive Overlay Studio
+          </h1>
+          <p className="text-xs text-slate-400">
+            Active Profile: {activeProfile.name} · Backend:{' '}
+            {activeBackend === 'shizuku' ? 'Shizuku' : 'Accessibility Fallback'} · Sensitivity:{' '}
+            {settings.cameraSensitivity.toFixed(1)}x
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="sr-only" htmlFor="studio-profile-select">
+            Select active profile
+          </label>
+          <select
+            id="studio-profile-select"
+            value={activeProfile.id}
+            onChange={(e) => onSelectProfile(e.target.value)}
+            className="rounded-lg border border-white/12 bg-[#131720] px-3 py-2 text-xs font-medium text-slate-100 focus:border-emerald-500 focus:outline-none"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.buttons.length} keys)
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={addCustomButton}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#131720] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Add Button
+          </button>
+
+          <button
+            type="button"
+            onClick={addMacroButton}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-2 text-xs font-medium text-purple-200 hover:bg-purple-500/20 cursor-pointer whitespace-nowrap"
+          >
+            <Zap className="h-3.5 w-3.5" />
+            Add Macro
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onExportJson(activeProfile)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#131720] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export JSON
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split: Landscape Overlay Canvas + Inspector / Event Stream */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        {/* Landscape Device Viewport */}
+        <div className="xl:col-span-8">
+          <div className="rounded-2xl border border-white/12 bg-[#06080C] p-3">
+            <div
+              ref={viewportRef}
+              data-testid="overlay-viewport"
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              onPointerCancel={handleCanvasPointerUp}
+              className="relative w-full overflow-hidden rounded-xl border border-white/8 select-none touch-none"
+              style={{ aspectRatio: '16 / 9' }}
+            >
+              {/* Stylized Minecraft Bedrock Landscape Backdrop */}
+              <svg
+                viewBox="0 0 920 518"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <defs>
+                  <linearGradient id="mcSky" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#1B2A4A" />
+                    <stop offset="55%" stopColor="#3B5B8C" />
+                    <stop offset="100%" stopColor="#5C85B5" />
+                  </linearGradient>
+                </defs>
+                <rect width="920" height="518" fill="url(#mcSky)" />
+                {/* Distant voxel mountains */}
+                <path
+                  d="M0 320 L110 250 L200 290 L320 210 L450 280 L580 220 L710 270 L830 230 L920 280 L920 518 L0 518 Z"
+                  fill="#23374D"
+                />
+                {/* Grass terrain plane */}
+                <rect x="0" y="340" width="920" height="178" fill="#2D5A36" />
+                <rect x="0" y="340" width="920" height="12" fill="#3F7A47" />
+                {/* Voxel blocks */}
+                <rect x="640" y="290" width="52" height="52" fill="#4E7E46" stroke="#223A22" strokeWidth="2" />
+                <rect x="692" y="290" width="52" height="52" fill="#6D543D" stroke="#2D2218" strokeWidth="2" />
+                <rect x="692" y="238" width="52" height="52" fill="#4E7E46" stroke="#223A22" strokeWidth="2" />
+                {/* Crosshair */}
+                <line x1="452" y1="259" x2="468" y2="259" stroke="#F8FAFC" strokeWidth="2" strokeOpacity="0.8" />
+                <line x1="460" y1="251" x2="460" y2="267" stroke="#F8FAFC" strokeWidth="2" strokeOpacity="0.8" />
+              </svg>
+
+              {/* Simulated Edge-to-Edge Display Cutout Punch-Hole */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1.5 top-1/2 h-4 w-4 -translate-y-1/2 rounded-full bg-black border border-white/15 sm:h-5 sm:w-5"
+              />
+
+              {/* Edit Mode Snap Grid */}
+              {isEditMode && settings.gridSnapEnabled && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    backgroundImage: `linear-gradient(to right, rgba(255,255,255,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.08) 1px, transparent 1px)`,
+                    backgroundSize: `${(settings.gridSizeDp / CANVAS_W) * 100}% ${(settings.gridSizeDp / CANVAS_H) * 100}%`,
+                  }}
+                />
+              )}
+
+              {/* Floating "Control Editor / Toggle" Menu Icon Bar (PojavLauncher Cogwheel Context Bar) */}
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute left-1/2 top-2.5 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-white/15 bg-[#22252A]/85 px-2 py-1 backdrop-blur-sm"
+              >
+                <button
+                  type="button"
+                  onClick={() => setIsEditMode((v) => !v)}
+                  aria-label={isEditMode ? 'Lock Controls' : 'Unlock Edit Mode'}
+                  title={isEditMode ? 'Lock Controls' : 'Edit Mode'}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer sm:px-2.5 sm:text-xs ${
+                    isEditMode
+                      ? 'bg-sky-400 text-slate-950'
+                      : 'text-slate-100 hover:bg-white/10'
+                  }`}
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  {isEditMode ? <Unlock className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
+                  {isEditMode ? 'Editing' : 'Locked'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsHudVisible((v) => !v)}
+                  aria-label={isHudVisible ? 'Hide HUD' : 'Show HUD'}
+                  title={isHudVisible ? 'Hide HUD' : 'Show HUD'}
+                  className="rounded-lg p-1.5 text-slate-200 hover:bg-white/10 cursor-pointer"
+                >
+                  {isHudVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsVirtualCursorOn((v) => !v)}
+                  aria-label="Toggle Virtual Mouse Cursor"
+                  title="Virtual Mouse Cursor"
+                  className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                    isVirtualCursorOn
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  <MousePointer2 className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsOnScreenKeyboardOn((v) => !v)}
+                  aria-label="Toggle On-Screen Keyboard"
+                  title="Test Over On-Screen Keyboard (IME)"
+                  className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                    isOnScreenKeyboardOn
+                      ? 'bg-amber-500/25 text-amber-300'
+                      : 'text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  <Keyboard className="h-3.5 w-3.5" />
+                </button>
+
+                {isEditMode && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({
+                        ...settings,
+                        gridSnapEnabled: !settings.gridSnapEnabled,
+                      })
+                    }
+                    aria-label="Toggle Grid Snap"
+                    title="Grid Snapping"
+                    className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                      settings.gridSnapEnabled
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <Grid className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* Simulated Android On-Screen Keyboard (IME) layer beneath floating overlay buttons */}
+              {isOnScreenKeyboardOn && (
+                <div
+                  data-testid="on-screen-keyboard"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="absolute inset-x-0 bottom-0 z-10 border-t border-white/15 bg-[#0F131B]/92 px-3 py-2 backdrop-blur-sm"
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#181E2B] px-2.5 py-1">
+                    <span className="text-[10px] font-medium text-slate-400 shrink-0">
+                      IME Chat:
+                    </span>
+                    <input
+                      type="text"
+                      aria-label="On-screen keyboard chat input"
+                      value={imeInputText}
+                      onChange={(e) => setImeInputText(e.target.value)}
+                      className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-slate-100 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-col items-center gap-1">
+                    {['QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'].map((row) => (
+                      <div key={row} className="flex items-center justify-center gap-1">
+                        {row.split('').map((ch) => (
+                          <button
+                            key={ch}
+                            type="button"
+                            onClick={() => {
+                              setImeInputText((prev) => prev + ch.toLowerCase());
+                              appendLog('KEY_DOWN', `IME_${ch}`, `Soft keyboard "${ch}"`);
+                            }}
+                            className="h-6 w-6 rounded bg-[#232B3B] font-mono text-[10px] font-medium text-slate-200 hover:bg-slate-600 cursor-pointer sm:h-7 sm:w-8"
+                          >
+                            {ch}
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Floating Overlay Virtual Buttons & Joystick (z-20 sits cleanly OVER on-screen keyboard) */}
+              {(isHudVisible || isEditMode) &&
+                activeProfile.buttons.map((btn) => {
+                  const isPressed = Boolean(pressedIds[btn.id] || latchedIds[btn.id]);
+                  const isSelected = isEditMode && selectedButtonId === btn.id;
+                  const isMacro = btn.actionType === 'macro';
+                  const isJoystick = btn.actionType === 'joystick';
+                  const leftPct = (btn.xFraction * 100).toFixed(2);
+                  const topPct = (btn.yFraction * 100).toFixed(2);
+                  const widthPct = ((btn.widthDp / CANVAS_W) * 100).toFixed(2);
+                  const heightPct = ((btn.heightDp / CANVAS_H) * 100).toFixed(2);
+                  const knob = joystickKnobs[btn.id] ?? { xPct: 0, yPct: 0 };
+
+                  const displayLabel =
+                    btn.actionType === 'special_cursor' && btn.label.toLowerCase() === 'mouse'
+                      ? isVirtualCursorOn
+                        ? 'Mouse ON'
+                        : 'Mouse OFF'
+                      : btn.label;
+
+                  const resolvedBorderColor = isSelected
+                    ? '#38BDF8'
+                    : btn.strokeColorHex === '#525866'
+                    ? 'rgba(255, 255, 255, 0.22)'
+                    : btn.strokeColorHex;
+
+                  return (
+                    <div
+                      key={btn.id}
+                      data-testid={`overlay-btn-${btn.id}`}
+                      style={{
+                        left: `${leftPct}%`,
+                        top: `${topPct}%`,
+                        width: `${widthPct}%`,
+                        height: `${heightPct}%`,
+                        borderRadius: isJoystick ? '9999px' : `${btn.cornerRadiusDp}px`,
+                        backgroundColor:
+                          isPressed && !isJoystick
+                            ? 'rgba(255, 255, 255, 0.28)'
+                            : `${btn.bgColorHex}${Math.round(btn.bgOpacity * 255)
+                                .toString(16)
+                                .padStart(2, '0')}`,
+                        borderWidth: `${isSelected ? 2 : btn.strokeWidthDp}px`,
+                        borderColor: resolvedBorderColor,
+                        color: btn.textColorHex,
+                      }}
+                      className={`absolute z-20 flex items-center justify-center border font-sans text-[9px] font-medium tracking-tight backdrop-blur-[1px] transition-colors sm:text-[11px] lg:text-xs ${
+                        isEditMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                      }`}
+                    >
+                      {isJoystick ? (
+                        <div
+                          data-testid={`joystick-knob-${btn.id}`}
+                          style={{
+                            transform: `translate(${knob.xPct}%, ${knob.yPct}%)`,
+                          }}
+                          className="pointer-events-none h-[36%] w-[36%] rounded-full bg-[#D1D5DB]/85 shadow-sm"
+                        />
+                      ) : (
+                        <span className="truncate px-1">{displayLabel}</span>
+                      )}
+                      {isEditMode && btn.swipeable && !isJoystick && (
+                        <ArrowLeftRight
+                          aria-hidden="true"
+                          className="pointer-events-none absolute right-0.5 top-0.5 h-2.5 w-2.5 text-sky-300/80"
+                        />
+                      )}
+                      {isMacro && isEditMode && (
+                        <Zap
+                          aria-hidden="true"
+                          className="pointer-events-none absolute left-0.5 top-0.5 h-2.5 w-2.5 text-slate-300/85"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+
+              {/* Virtual Mouse Cursor Pointer */}
+              {isVirtualCursorOn && (
+                <div
+                  data-testid="virtual-cursor"
+                  style={{
+                    left: `${(virtualCursorPos.x / CANVAS_W) * 100}%`,
+                    top: `${(virtualCursorPos.y / CANVAS_H) * 100}%`,
+                    width: `${settings.virtualCursorSizeDp}px`,
+                    height: `${settings.virtualCursorSizeDp}px`,
+                  }}
+                  className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-slate-950 bg-slate-100/90 shadow"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            <p>
+              Play Mode: click or slide across swipeable keys (1–9, WASD) without lifting to
+              trigger Swipe-to-Activate, or use your physical keyboard.
+            </p>
+            <span className="font-mono text-slate-300 shrink-0">
+              Hotbar Slot: {activeHotbarSlot}
+            </span>
+          </div>
+        </div>
+
+        {/* Right Side Panel: Button Inspector (Edit Mode) + Input Injector Event Stream */}
+        <div className="space-y-4 xl:col-span-4">
+          {isEditMode && selectedButton ? (
+            <section className="rounded-2xl border border-white/8 bg-[#131720] p-5 space-y-4">
+              <div className="flex items-center justify-between border-b border-white/6 pb-3">
+                <div className="flex items-center gap-2">
+                  <Edit3 className="h-4 w-4 text-emerald-400" />
+                  <h2 className="font-display text-sm font-semibold text-slate-100">
+                    Button Inspector
+                  </h2>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={duplicateSelectedButton}
+                    aria-label="Clone button"
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202C] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Clone
+                  </button>
+                  <button
+                    type="button"
+                    onClick={deleteSelectedButton}
+                    aria-label="Delete button"
+                    className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-label-input">
+                    Label
+                  </label>
+                  <input
+                    id="btn-label-input"
+                    type="text"
+                    value={selectedButton.label}
+                    onChange={(e) => updateSelectedButton({ label: e.target.value })}
+                    className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-key-select">
+                    Key / Mouse / Macro
+                  </label>
+                  <select
+                    id="btn-key-select"
+                    value={selectedButton.keyCodeName}
+                    onChange={(e) => {
+                      const opt = KEY_CODE_CATALOG.find((k) => k.keyCodeName === e.target.value);
+                      if (!opt) return;
+                      updateSelectedButton({
+                        actionType: opt.actionType,
+                        keyCode: opt.keyCode,
+                        keyCodeName: opt.keyCodeName,
+                        mouseButton: opt.mouseButton,
+                        macroSteps:
+                          opt.actionType === 'macro' && !selectedButton.macroSteps?.length
+                            ? MACRO_TEMPLATES[0].steps.map((s) => ({ ...s }))
+                            : selectedButton.macroSteps,
+                      });
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    {KEY_CODE_CATALOG.map((k) => (
+                      <option key={k.keyCodeName} value={k.keyCodeName}>
+                        {k.label} ({k.keyCodeName})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-400">
+                    <span>Width</span>
+                    <span className="font-mono">{selectedButton.widthDp}dp</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Button width"
+                    min={28}
+                    max={140}
+                    value={selectedButton.widthDp}
+                    onChange={(e) => updateSelectedButton({ widthDp: Number(e.target.value) })}
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-400">
+                    <span>Height</span>
+                    <span className="font-mono">{selectedButton.heightDp}dp</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Button height"
+                    min={28}
+                    max={140}
+                    value={selectedButton.heightDp}
+                    onChange={(e) => updateSelectedButton({ heightDp: Number(e.target.value) })}
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-400">
+                    <span>Corner Radius</span>
+                    <span className="font-mono">{selectedButton.cornerRadiusDp}dp</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Corner radius"
+                    min={0}
+                    max={32}
+                    value={selectedButton.cornerRadiusDp}
+                    onChange={(e) =>
+                      updateSelectedButton({ cornerRadiusDp: Number(e.target.value) })
+                    }
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-400">
+                    <span>Opacity</span>
+                    <span className="font-mono">{Math.round(selectedButton.bgOpacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Background opacity"
+                    min={0.1}
+                    max={0.95}
+                    step={0.05}
+                    value={selectedButton.bgOpacity}
+                    onChange={(e) => updateSelectedButton({ bgOpacity: Number(e.target.value) })}
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-400">
+                    <span>Border Stroke</span>
+                    <span className="font-mono">{selectedButton.strokeWidthDp}dp</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Border stroke width"
+                    min={0}
+                    max={5}
+                    step={0.5}
+                    value={selectedButton.strokeWidthDp}
+                    onChange={(e) =>
+                      updateSelectedButton({ strokeWidthDp: Number(e.target.value) })
+                    }
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-trigger-select">
+                    Trigger Mode
+                  </label>
+                  <select
+                    id="btn-trigger-select"
+                    value={selectedButton.triggerMode}
+                    onChange={(e) =>
+                      updateSelectedButton({
+                        triggerMode: e.target.value === 'toggle' ? 'toggle' : 'momentary',
+                      })
+                    }
+                    className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="momentary">Hold / Momentary</option>
+                    <option value="toggle">Toggle Latch</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-white/6 pt-3">
+                <span className="text-xs text-slate-300">Swipe / Slide-to-Activate</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={selectedButton.swipeable}
+                  aria-label="Swipeable Slide-to-Activate"
+                  onClick={() => updateSelectedButton({ swipeable: !selectedButton.swipeable })}
+                  className={`relative inline-flex h-5 w-10 items-center rounded-full transition-colors cursor-pointer ${
+                    selectedButton.swipeable ? 'bg-emerald-500' : 'bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                      selectedButton.swipeable ? 'translate-x-5' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-white/6 pt-3">
+                <span className="text-xs text-slate-400">Texture Style</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSelectedButton({
+                      cornerRadiusDp: selectedButton.actionType === 'joystick' ? 999 : 2,
+                      bgOpacity: 0.52,
+                      bgColorHex: '#22252A',
+                      strokeWidthDp: 1,
+                      strokeColorHex: selectedButton.actionType === 'joystick' ? '#64748B' : '#525866',
+                      textColorHex: '#F8FAFC',
+                    })
+                  }
+                  className="rounded-md border border-white/12 bg-[#1A202C] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                >
+                  Pojav Classic Texture
+                </button>
+              </div>
+
+              {selectedButton.actionType === 'macro' && (
+                <div className="space-y-3 border-t border-white/6 pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-purple-300">
+                      Macro Sequence ({selectedButton.macroSteps?.length ?? 0} steps)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextStep: MacroStep = {
+                          id: `ms_${Date.now()}`,
+                          action: 'tap',
+                          targetType: 'key',
+                          keyCode: 62,
+                          keyCodeName: 'KEYCODE_SPACE',
+                          mouseButton: 0,
+                          label: 'SPACE',
+                          delayMs: 45,
+                        };
+                        updateSelectedButton({
+                          macroSteps: [...(selectedButton.macroSteps ?? []), nextStep],
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-purple-500/30 bg-purple-500/10 px-2 py-1 text-[11px] font-medium text-purple-200 hover:bg-purple-500/20 cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Step
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {MACRO_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        onClick={() =>
+                          updateSelectedButton({
+                            label: tpl.label,
+                            name: `${tpl.name} Macro`,
+                            macroSteps: tpl.steps.map((s) => ({ ...s, id: `${s.id}_${Date.now()}` })),
+                          })
+                        }
+                        className="rounded-md border border-white/10 bg-[#0B0E14] px-2 py-1 text-[11px] text-slate-300 hover:border-purple-400/50 cursor-pointer"
+                      >
+                        {tpl.name}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                    {(selectedButton.macroSteps ?? []).map((step, idx) => (
+                      <div
+                        key={step.id}
+                        className="flex items-center gap-1.5 rounded-lg border border-white/8 bg-[#0B0E14] p-1.5"
+                      >
+                        <select
+                          aria-label={`Macro step ${idx + 1} action`}
+                          value={step.action}
+                          onChange={(e) => {
+                            const action = e.target.value as MacroStepAction;
+                            const next = (selectedButton.macroSteps ?? []).map((s) =>
+                              s.id === step.id ? { ...s, action } : s
+                            );
+                            updateSelectedButton({ macroSteps: next });
+                          }}
+                          className="rounded border border-white/10 bg-[#131720] px-1.5 py-1 text-[11px] text-slate-200"
+                        >
+                          <option value="tap">TAP</option>
+                          <option value="down">DOWN</option>
+                          <option value="up">UP</option>
+                          <option value="delay">WAIT</option>
+                        </select>
+
+                        {step.action !== 'delay' && (
+                          <select
+                            aria-label={`Macro step ${idx + 1} key`}
+                            value={step.keyCodeName}
+                            onChange={(e) => {
+                              const opt = KEY_CODE_CATALOG.find(
+                                (k) => k.keyCodeName === e.target.value
+                              );
+                              if (!opt) return;
+                              const next = (selectedButton.macroSteps ?? []).map((s) =>
+                                s.id === step.id
+                                  ? {
+                                      ...s,
+                                      targetType: (
+                                        opt.actionType === 'mouse_button' ? 'mouse_button' : 'key'
+                                      ) as 'key' | 'mouse_button',
+                                      keyCode: opt.keyCode,
+                                      keyCodeName: opt.keyCodeName,
+                                      mouseButton: opt.mouseButton,
+                                      label: opt.label,
+                                    }
+                                  : s
+                              );
+                              updateSelectedButton({ macroSteps: next });
+                            }}
+                            className="min-w-0 flex-1 rounded border border-white/10 bg-[#131720] px-1.5 py-1 text-[11px] text-slate-200"
+                          >
+                            {KEY_CODE_CATALOG.filter(
+                              (k) => k.actionType === 'key' || k.actionType === 'mouse_button'
+                            ).map((k) => (
+                              <option key={k.keyCodeName} value={k.keyCodeName}>
+                                {k.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        <input
+                          type="number"
+                          aria-label={`Macro step ${idx + 1} delay ms`}
+                          min={10}
+                          max={3000}
+                          step={5}
+                          value={step.delayMs}
+                          onChange={(e) => {
+                            const delayMs = Number(e.target.value) || 30;
+                            const next = (selectedButton.macroSteps ?? []).map((s) =>
+                              s.id === step.id ? { ...s, delayMs } : s
+                            );
+                            updateSelectedButton({ macroSteps: next });
+                          }}
+                          className="w-14 rounded border border-white/10 bg-[#131720] px-1.5 py-1 font-mono text-[11px] text-slate-200"
+                        />
+                        <span className="text-[10px] text-slate-500">ms</span>
+
+                        <button
+                          type="button"
+                          aria-label={`Remove macro step ${idx + 1}`}
+                          onClick={() => {
+                            const next = (selectedButton.macroSteps ?? []).filter(
+                              (s) => s.id !== step.id
+                            );
+                            updateSelectedButton({ macroSteps: next });
+                          }}
+                          className="p-1 text-slate-400 hover:text-red-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          ) : (
+            <section className="rounded-2xl border border-white/8 bg-[#131720] p-5">
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="font-display text-sm font-semibold text-slate-100">
+                  Input Injector Stream
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setEventLogs([])}
+                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+
+              {eventLogs.length === 0 ? (
+                <div className="rounded-xl border border-white/6 bg-[#0B0E14] px-4 py-8 text-center text-xs text-slate-400">
+                  Press any virtual button or slide across the 1–9 hotbar to inspect dispatched
+                  KeyEvent and MotionEvent calls.
+                </div>
+              ) : (
+                <div className="max-h-[360px] space-y-1.5 overflow-y-auto pr-1">
+                  {eventLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-white/6 bg-[#0B0E14] px-3 py-2 font-mono text-[11px]"
+                    >
+                      <div className="flex items-center gap-2 truncate">
+                        <span
+                          className={
+                            log.eventType.endsWith('DOWN')
+                              ? 'text-emerald-400'
+                              : log.eventType.endsWith('UP')
+                              ? 'text-amber-300'
+                              : 'text-sky-300'
+                          }
+                        >
+                          {log.eventType}
+                        </span>
+                        <span className="text-slate-100">{log.code}</span>
+                      </div>
+                      <span className="text-slate-500 shrink-0">{log.backend}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

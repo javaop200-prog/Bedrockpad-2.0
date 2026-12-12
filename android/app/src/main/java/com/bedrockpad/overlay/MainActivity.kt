@@ -1,0 +1,155 @@
+package com.bedrockpad.overlay
+
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import com.bedrockpad.overlay.data.ProfileRepository
+import com.bedrockpad.overlay.input.InputInjector
+import com.bedrockpad.overlay.model.ControlJsonSerializer
+import com.bedrockpad.overlay.model.ControlProfile
+import com.bedrockpad.overlay.model.DefaultProfiles
+import com.bedrockpad.overlay.model.GlobalSettings
+import com.bedrockpad.overlay.service.BedrockAccessibilityService
+import com.bedrockpad.overlay.service.OverlayForegroundService
+import com.bedrockpad.overlay.ui.HomeDashboardScreen
+import com.bedrockpad.overlay.ui.theme.BedrockPadTheme
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var repository: ProfileRepository
+    private var pendingExportJson: String? = null
+    private var permissionRefreshTick by mutableIntStateOf(0)
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        permissionRefreshTick++
+        if (grantResult != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Shizuku denied; Accessibility fallback active.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val importJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri ?: return@registerForActivityResult
+        val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return@registerForActivityResult
+        kotlinx.coroutines.MainScope().launch {
+            repository.importProfileJson(text)
+                .onSuccess { Toast.makeText(this@MainActivity, "Imported ${it.name}", Toast.LENGTH_SHORT).show() }
+                .onFailure { Toast.makeText(this@MainActivity, "Invalid JSON layout", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    private val exportJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        val json = pendingExportJson ?: return@registerForActivityResult
+        uri ?: return@registerForActivityResult
+        contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(json) }
+        Toast.makeText(this, "Control layout exported", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        repository = ProfileRepository(applicationContext)
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+
+        setContent {
+            BedrockPadTheme {
+                val scope = rememberCoroutineScope()
+                val profiles by repository.profilesFlow.collectAsState(initial = DefaultProfiles.presets())
+                val activeProfileId by repository.activeProfileIdFlow.collectAsState(initial = DefaultProfiles.presets().first().id)
+                val settings by repository.settingsFlow.collectAsState(initial = GlobalSettings())
+
+                val tick = permissionRefreshTick
+                val hasOverlay = remember(tick) { Settings.canDrawOverlays(this) }
+                val shizukuAvailable = remember(tick) { InputInjector.isShizukuAvailable() }
+                val shizukuGranted = remember(tick) { InputInjector.isShizukuGranted() }
+                val accessibilityEnabled = remember(tick) { BedrockAccessibilityService.instance != null }
+
+                HomeDashboardScreen(
+                    hasOverlayPermission = hasOverlay,
+                    isShizukuAvailable = shizukuAvailable,
+                    isShizukuGranted = shizukuGranted,
+                    isAccessibilityEnabled = accessibilityEnabled,
+                    profiles = profiles,
+                    activeProfileId = activeProfileId,
+                    settings = settings,
+                    onRequestOverlayPermission = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    },
+                    onRequestShizukuPermission = {
+                        if (InputInjector.isShizukuAvailable()) {
+                            Shizuku.requestPermission(1001)
+                        } else {
+                            Toast.makeText(this, "Start Shizuku app first or enable Accessibility.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onOpenAccessibilitySettings = {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onSelectProfile = { id -> scope.launch { repository.setActiveProfileId(id) } },
+                    onCreateProfile = { scope.launch { repository.createProfile("Custom ${profiles.size + 1}") } },
+                    onDuplicateProfile = { id -> scope.launch { repository.duplicateProfile(id) } },
+                    onDeleteProfile = { id -> scope.launch { repository.deleteProfile(id) } },
+                    onImportJson = { importJsonLauncher.launch(arrayOf("application/json", "*/*")) },
+                    onExportJson = { profile: ControlProfile ->
+                        pendingExportJson = ControlJsonSerializer.exportProfile(profile, settings)
+                        exportJsonLauncher.launch("${profile.name.lowercase().replace(" ", "_")}.json")
+                    },
+                    onUpdateSettings = { next -> scope.launch { repository.saveSettings(next) } },
+                    onLaunchOverlayAndMinecraft = { launchOverlayAndMinecraft() }
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permissionRefreshTick++
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        super.onDestroy()
+    }
+
+    private fun launchOverlayAndMinecraft() {
+        if (!Settings.canDrawOverlays(this)) return
+        val serviceIntent = Intent(this, OverlayForegroundService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(this, serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+
+        val mcIntent = packageManager.getLaunchIntentForPackage("com.mojang.minecraftpe")
+        if (mcIntent != null) {
+            mcIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(mcIntent)
+        } else {
+            Toast.makeText(this, "Overlay started (Minecraft Bedrock not installed)", Toast.LENGTH_LONG).show()
+        }
+    }
+}

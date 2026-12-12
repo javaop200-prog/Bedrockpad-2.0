@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BedrockPad</string>
+    <string name="accessibility_service_label">BedrockPad Input Bridge</string>
+    <string name="accessibility_service_description">Fallback input dispatcher for virtual keyboard and mouse controls when Shizuku is unavailable.</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "BedrockPad",
+  "description": "PojavLauncher-style customizable floating control overlay studio, interactive simulator, and Android Kotlin project for Minecraft: Bedrock Edition.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
