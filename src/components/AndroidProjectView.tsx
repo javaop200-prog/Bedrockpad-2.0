@@ -1,8 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { Check, Copy, Download, FileCode2, FolderTree } from 'lucide-react';
-import workflowYaml from '../../android/.github/workflows/build-apk.yml?raw';
-import rootWorkflowYaml from '../../.github/workflows/build-apk.yml?raw';
+import workflowYaml from '../../.github/workflows/build-apk.yml?raw';
 
 const androidRawFiles = import.meta.glob('/android/**/*', {
   query: '?raw',
@@ -49,7 +48,7 @@ export const AndroidProjectView: React.FC = () => {
   };
 
   const handleCopyRootWorkflow = async () => {
-    await navigator.clipboard.writeText(rootWorkflowYaml);
+    await navigator.clipboard.writeText(workflowYaml);
     setCopiedWorkflow(true);
     setTimeout(() => setCopiedWorkflow(false), 1800);
   };

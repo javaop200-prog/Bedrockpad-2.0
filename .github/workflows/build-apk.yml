@@ -37,11 +37,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-          gradle-home-cache-cleanup: true
+          cache-cleanup: always
 
       - name: Build Debug APK
         working-directory: android
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -55,6 +55,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           APK_FILE=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "Error: APK file not found!"
+            exit 1
+          fi
           VERSION_TAG="v1.0.${{ github.run_number }}"
           if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
             VERSION_TAG="v1.0.${{ github.run_number }}-r${{ github.run_attempt }}"
