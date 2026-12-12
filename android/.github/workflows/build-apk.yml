@@ -54,9 +54,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
-          cp "$APK_FILE" BedrockPad-debug.apk
-          if gh release view latest-apk >/dev/null 2>&1; then
-            gh release upload latest-apk BedrockPad-debug.apk --clobber
-          else
-            gh release create latest-apk BedrockPad-debug.apk --title "BedrockPad Debug APK" --notes "Automated Android debug build from GitHub Actions."
+          VERSION_TAG="v1.0.${{ github.run_number }}"
+          if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
+            VERSION_TAG="v1.0.${{ github.run_number }}-r${{ github.run_attempt }}"
           fi
+          APK_NAME="BedrockPad-debug-${VERSION_TAG}.apk"
+          cp "$APK_FILE" "$APK_NAME"
+          gh release create "$VERSION_TAG" "$APK_NAME" \
+            --latest \
+            --title "BedrockPad Debug APK (${VERSION_TAG})" \
+            --notes "Automated Android debug build from commit ${GITHUB_SHA::7} (workflow run #${{ github.run_number }})."
