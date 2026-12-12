@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import { Check, Copy, Download, FileCode2, FolderTree } from 'lucide-react';
 import workflowYaml from '../../android/.github/workflows/build-apk.yml?raw';
+import rootWorkflowYaml from '../../.github/workflows/build-apk.yml?raw';
 
 const androidRawFiles = import.meta.glob('/android/**/*', {
   query: '?raw',
@@ -35,6 +36,7 @@ export const AndroidProjectView: React.FC = () => {
       ''
   );
   const [copied, setCopied] = useState(false);
+  const [copiedWorkflow, setCopiedWorkflow] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
   const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0];
@@ -44,6 +46,12 @@ export const AndroidProjectView: React.FC = () => {
     await navigator.clipboard.writeText(selectedFile.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleCopyRootWorkflow = async () => {
+    await navigator.clipboard.writeText(rootWorkflowYaml);
+    setCopiedWorkflow(true);
+    setTimeout(() => setCopiedWorkflow(false), 1800);
   };
 
   const handleDownloadZip = async () => {
@@ -93,13 +101,25 @@ export const AndroidProjectView: React.FC = () => {
       </div>
 
       {/* Build Instructions Banner */}
-      <div className="rounded-xl border border-white/8 bg-[#131720] p-4 text-xs text-slate-300 leading-relaxed">
-        <span className="font-semibold text-slate-100">Compiling the APK:</span> Download the ZIP
-        archive above and either open <code className="text-emerald-400">BedrockPad/</code> in
-        Android Studio (Build → Build APK(s)), run{' '}
-        <code className="text-emerald-400">gradle assembleDebug</code> locally with JDK 17 + Android
-        SDK 36, or push to GitHub to trigger{' '}
-        <code className="text-emerald-400">.github/workflows/build-apk.yml</code>.
+      <div className="flex flex-col gap-3 rounded-xl border border-white/8 bg-[#131720] p-4 text-xs text-slate-300 leading-relaxed sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <span className="font-semibold text-slate-100">GitHub APK Build:</span> GitHub Actions
+          only reads workflows placed at the repository root{' '}
+          <code className="text-emerald-400">.github/workflows/build-apk.yml</code> (not{' '}
+          <code className="text-slate-400">android/.github/workflows/</code>). Once added to your
+          repo root and pushed, GitHub builds and publishes{' '}
+          <code className="text-emerald-400">BedrockPad-debug.apk</code> straight to your
+          repository&apos;s <strong className="text-slate-100">Releases</strong> &amp;{' '}
+          <strong className="text-slate-100">Actions</strong> tabs.
+        </div>
+        <button
+          type="button"
+          onClick={handleCopyRootWorkflow}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 cursor-pointer whitespace-nowrap shrink-0"
+        >
+          {copiedWorkflow ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          {copiedWorkflow ? 'Copied Workflow YAML' : 'Copy Root Workflow YAML'}
+        </button>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

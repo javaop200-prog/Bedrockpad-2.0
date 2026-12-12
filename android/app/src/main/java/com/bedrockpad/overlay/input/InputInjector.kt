@@ -49,7 +49,13 @@ class ShizukuInputBackend : InputBackend {
             return shellWriter
         }
         return runCatching {
-            val proc = Shizuku.newProcess(arrayOf("sh"), null, null)
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            val proc = method.invoke(null, arrayOf("sh"), null, null) as Process
             shellProcess = proc
             OutputStreamWriter(proc.outputStream).also { shellWriter = it }
         }.getOrNull()

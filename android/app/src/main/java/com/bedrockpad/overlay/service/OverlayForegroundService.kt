@@ -144,6 +144,7 @@ class OverlayForegroundService : LifecycleService(), SavedStateRegistryOwner {
     )
 
     override fun onCreate() {
+        savedStateRegistryController.performAttach()
         super.onCreate()
         savedStateRegistryController.performRestore(null)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
