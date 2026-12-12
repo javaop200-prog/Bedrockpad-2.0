@@ -51,11 +51,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -219,6 +223,17 @@ class OverlayForegroundService : LifecycleService() {
     private var lastPlayLayoutSignature: String? = null
     private var saveProfileJob: Job? = null
     private var pendingBringMenuToFront = false
+    private var displayManager: DisplayManager? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && isServiceAlive) {
+                mainHandler.post { syncScreenDimensionsIfChanged() }
+            }
+        }
+    }
 
     private data class WasdDirectionState(
         val w: Boolean = false,
@@ -231,6 +246,7 @@ class OverlayForegroundService : LifecycleService() {
         super.onCreate()
         isServiceAlive = true
         overlayUiContext = resolveOverlayUiContext()
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         windowManager = (overlayUiContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
             ?: (getSystemService(Context.WINDOW_SERVICE) as WindowManager)
         repository = ProfileRepository(applicationContext)
@@ -248,13 +264,23 @@ class OverlayForegroundService : LifecycleService() {
             return
         }
 
+        runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
         screenSizeState = currentScreenSize()
         virtualCursorPos = Offset(screenSizeState.first * 0.5f, screenSizeState.second * 0.5f)
         attachMenuChipWindow()
 
         serviceScope.launch {
             repository.settingsFlow.collectLatest { next ->
+                val swipeChanged = settingsState.swipeableEnabled != next.swipeableEnabled
+                val appChanged = settingsState.activeAppPackage != next.activeAppPackage ||
+                    settingsState.selectedApps != next.selectedApps
                 settingsState = next
+                if (swipeChanged) {
+                    syncOverlayModeWindows()
+                }
+                if (appChanged && isServiceAlive) {
+                    updateNotificationText()
+                }
             }
         }
         serviceScope.launch {
@@ -290,14 +316,22 @@ class OverlayForegroundService : LifecycleService() {
             attachMenuChipWindow()
         }
         syncOverlayModeWindows()
+        // Re-check bounds shortly after launching a landscape game from portrait launcher
+        mainHandler.postDelayed({ syncScreenDimensionsIfChanged() }, 350L)
+        mainHandler.postDelayed({ syncScreenDimensionsIfChanged() }, 900L)
         return START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!isServiceAlive) return
+        syncScreenDimensionsIfChanged()
+    }
+
+    private fun syncScreenDimensionsIfChanged() {
+        if (!isServiceAlive) return
         val updatedSize = currentScreenSize()
-        if (updatedSize != screenSizeState) {
+        if (updatedSize != screenSizeState && updatedSize.first > 0f && updatedSize.second > 0f) {
             screenSizeState = updatedSize
             virtualCursorPos = Offset(
                 virtualCursorPos.x.coerceIn(0f, updatedSize.first),
@@ -309,6 +343,7 @@ class OverlayForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         isServiceAlive = false
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         mainHandler.removeCallbacksAndMessages(null)
         saveProfileJob?.cancel()
         releaseAllActiveKeys()
@@ -389,8 +424,9 @@ class OverlayForegroundService : LifecycleService() {
                 WindowManager.LayoutParams.FLAG_SPLIT_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 18
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            x = 8
+            y = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -415,6 +451,40 @@ class OverlayForegroundService : LifecycleService() {
         } else {
             owner.destroy()
         }
+    }
+
+    private fun addNewButtonToActiveProfile() {
+        val current = activeProfileState ?: return
+        val newId = UUID.randomUUID().toString()
+        val newBtn = ControlButtonData(
+            id = newId,
+            name = "Button ${current.buttons.size + 1}",
+            label = "K${(current.buttons.size % 9) + 1}",
+            keyCode = KeyEvent.KEYCODE_SPACE,
+            xFraction = 0.44f,
+            yFraction = 0.40f,
+            widthDp = 64f,
+            heightDp = 64f,
+            cornerRadiusDp = 4f,
+            bgOpacity = 0.55f,
+            swipeable = true
+        )
+        val updated = current.copy(buttons = current.buttons + newBtn)
+        activeProfileState = updated
+        selectedButtonId = newId
+        isEditMode = true
+        scheduleProfileSave(updated)
+        syncOverlayModeWindows()
+    }
+
+    private fun saveAndExitEditMode() {
+        activeProfileState?.let { profile ->
+            scheduleProfileSave(profile)
+        }
+        isEditMode = false
+        selectedButtonId = null
+        menuExpanded = false
+        syncOverlayModeWindows()
     }
 
     private fun scheduleBringMenuToFront() {
@@ -494,9 +564,11 @@ class OverlayForegroundService : LifecycleService() {
     private fun rebuildPlayClusterWindows(profile: ControlProfile) {
         val (screenW, screenH) = screenSizeState
         val densityScale = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val swipeMaster = settingsState.swipeableEnabled
         val signature = buildString {
             append(profile.id).append('|')
             append(screenW.roundToInt()).append('x').append(screenH.roundToInt()).append('|')
+            append(swipeMaster).append('|')
             profile.buttons.forEach {
                 append(it.id).append(':')
                 append(it.xFraction).append(',').append(it.yFraction).append(',')
@@ -511,7 +583,18 @@ class OverlayForegroundService : LifecycleService() {
 
         detachPlayClusterWindows()
         lastPlayLayoutSignature = signature
-        val clusters = computeTouchClusters(profile.buttons, screenW, screenH, densityScale)
+        val clusters = computeTouchClusters(
+            buttons = profile.buttons,
+            screenW = screenW,
+            screenH = screenH,
+            densityScale = densityScale,
+            globalSwipeableEnabled = swipeMaster
+        )
+
+        var overlapsTopCenterMenu = false
+        val menuZoneLeft = (screenW * 0.5f) - 130f * densityScale
+        val menuZoneRight = (screenW * 0.5f) + 130f * densityScale
+        val menuZoneBottom = 80f * densityScale
 
         clusters.forEach { cluster ->
             val rawLeft = if (cluster.leftPx.isFinite()) cluster.leftPx else 0f
@@ -525,6 +608,10 @@ class OverlayForegroundService : LifecycleService() {
             val topPx = topInt.toFloat()
             val widthPx = max(1, (rawRight - leftPx).roundToInt())
             val heightPx = max(1, (rawBottom - topPx).roundToInt())
+
+            if (!(leftPx + widthPx < menuZoneLeft || leftPx > menuZoneRight || topPx > menuZoneBottom)) {
+                overlapsTopCenterMenu = true
+            }
 
             val params = WindowManager.LayoutParams(
                 widthPx,
@@ -560,7 +647,9 @@ class OverlayForegroundService : LifecycleService() {
                 playClusterWindows.add(AttachedPlainWindow(clusterView, params))
             }
         }
-        scheduleBringMenuToFront()
+        if (menuChipWindow == null || overlapsTopCenterMenu) {
+            scheduleBringMenuToFront()
+        }
     }
 
     private fun invalidatePlayClusterViews() {
@@ -722,7 +811,8 @@ class OverlayForegroundService : LifecycleService() {
         screenW: Float,
         screenH: Float,
         densityScale: Float,
-        adjacencyGapDp: Float = 28f
+        adjacencyGapDp: Float = 28f,
+        globalSwipeableEnabled: Boolean = true
     ): List<TouchClusterWindow> {
         if (buttons.isEmpty() || screenW <= 0f || screenH <= 0f) return emptyList()
         val gapPx = adjacencyGapDp * densityScale
@@ -756,6 +846,7 @@ class OverlayForegroundService : LifecycleService() {
         val clusters = mutableListOf<TouchClusterWindow>()
 
         fun canSwipeMerge(a: RectBox, b: RectBox): Boolean {
+            if (!globalSwipeableEnabled) return false
             if (a.btn.actionType == ActionType.JOYSTICK || b.btn.actionType == ActionType.JOYSTICK) return false
             if (!a.btn.swipeable && !b.btn.swipeable) return false
             val sameGroup = !a.btn.swipeGroup.isNullOrBlank() && a.btn.swipeGroup == b.btn.swipeGroup
@@ -817,129 +908,270 @@ class OverlayForegroundService : LifecycleService() {
 
     @Composable
     private fun FloatingControlMenu() {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Surface(
-                color = ComposeColor(0xCC22252A),
-                shape = RoundedCornerShape(8.dp),
-                tonalElevation = 2.dp,
-                modifier = Modifier.border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(8.dp))
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            menuExpanded = false
-                            releaseAllActiveKeys()
-                            isEditMode = !isEditMode
-                            syncOverlayModeWindows()
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isEditMode) Icons.Default.Lock else Icons.Default.Edit,
-                            contentDescription = if (isEditMode) "Lock Controls" else "Edit Controls",
-                            tint = if (isEditMode) ComposeColor(0xFF38BDF8) else ComposeColor.White
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            menuExpanded = false
-                            releaseAllActiveKeys()
-                            isHudVisible = !isHudVisible
-                            syncOverlayModeWindows()
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isHudVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                            contentDescription = "Toggle HUD",
-                            tint = ComposeColor.White
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            isVirtualCursorEnabled = !isVirtualCursorEnabled
-                            syncVirtualCursorWindows()
-                            invalidatePlayClusterViews()
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mouse,
-                            contentDescription = "Toggle Virtual Mouse",
-                            tint = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor.White
-                        )
-                    }
-                    IconButton(
-                        onClick = { menuExpanded = !menuExpanded },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Context Menu & Profiles",
-                            tint = if (menuExpanded) ComposeColor(0xFF22C55E) else ComposeColor.White
-                        )
-                    }
-                    IconButton(
-                        onClick = { stopSelf() },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Stop Overlay",
-                            tint = ComposeColor(0xFFF87171)
-                        )
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = menuExpanded) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.End
+        ) {
+            AnimatedVisibility(visible = menuExpanded && !isEditMode) {
                 Surface(
-                    color = ComposeColor(0xEE131720),
-                    shape = RoundedCornerShape(10.dp),
+                    color = ComposeColor(0xF0131720),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .padding(top = 6.dp)
-                        .widthIn(min = 190.dp, max = 240.dp)
-                        .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(10.dp))
+                        .padding(end = 8.dp)
+                        .widthIn(min = 210.dp, max = 260.dp)
+                        .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(12.dp))
                 ) {
-                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                        profilesState.forEach { profile ->
-                            val isActive = profile.id == activeProfileState?.id
-                            Text(
-                                text = if (isActive) "● ${profile.name}" else profile.name,
-                                color = if (isActive) ComposeColor(0xFF22C55E) else ComposeColor.White,
-                                fontSize = 13.sp,
-                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        menuExpanded = false
-                                        releaseAllActiveKeys()
-                                        serviceScope.launch { repository.setActiveProfileId(profile.id) }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                            )
-                        }
-                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
-                        Text(
-                            text = "Open Dashboard",
-                            color = ComposeColor(0xFF38BDF8),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                    Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
                                     menuExpanded = false
-                                    val intent = Intent(this@OverlayForegroundService, MainActivity::class.java).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                    runCatching { startActivity(intent) }
+                                    releaseAllActiveKeys()
+                                    isEditMode = true
+                                    syncOverlayModeWindows()
                                 }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Edit,
+                                contentDescription = null,
+                                tint = ComposeColor(0xFF38BDF8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Edit Controls (Move/Resize)",
+                                color = ComposeColor.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    menuExpanded = false
+                                    releaseAllActiveKeys()
+                                    addNewButtonToActiveProfile()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = null,
+                                tint = ComposeColor(0xFF22C55E),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Add New Button",
+                                color = ComposeColor.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val nextSwipe = !settingsState.swipeableEnabled
+                                    releaseAllActiveKeys()
+                                    serviceScope.launch {
+                                        repository.saveSettings(settingsState.copy(swipeableEnabled = nextSwipe))
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFF94A3B8),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Swipeable Controls",
+                                    color = ComposeColor.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Text(
+                                text = if (settingsState.swipeableEnabled) "ON" else "OFF",
+                                color = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFFF87171),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    isVirtualCursorEnabled = !isVirtualCursorEnabled
+                                    syncVirtualCursorWindows()
+                                    invalidatePlayClusterViews()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Mouse,
+                                    contentDescription = null,
+                                    tint = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Virtual Mouse",
+                                    color = ComposeColor.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Text(
+                                text = if (isVirtualCursorEnabled) "ON" else "OFF",
+                                color = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    menuExpanded = false
+                                    releaseAllActiveKeys()
+                                    isHudVisible = !isHudVisible
+                                    syncOverlayModeWindows()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                if (isHudVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                tint = ComposeColor.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (isHudVisible) "Hide Overlay HUD" else "Show Overlay HUD",
+                                color = ComposeColor.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+
+                        if (settingsState.selectedApps.isNotEmpty()) {
+                            Text(
+                                text = "Switch App",
+                                color = ComposeColor(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
+                            )
+                            settingsState.selectedApps.forEach { app ->
+                                val isCurrent = app.packageName == settingsState.activeAppPackage
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            menuExpanded = false
+                                            releaseAllActiveKeys()
+                                            serviceScope.launch {
+                                                repository.saveSettings(settingsState.copy(activeAppPackage = app.packageName))
+                                            }
+                                            launchTargetAppFromService(app.packageName)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = app.label,
+                                        color = if (isCurrent) ComposeColor(0xFF38BDF8) else ComposeColor.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                    Icon(
+                                        Icons.Default.PlayArrow,
+                                        contentDescription = "Launch",
+                                        tint = ComposeColor(0xFF22C55E),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { stopSelf() }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = null,
+                                tint = ComposeColor(0xFFF87171),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Stop Overlay",
+                                color = ComposeColor(0xFFF87171),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
+                }
+            }
+
+            // Floating Ball on the Side
+            Surface(
+                shape = CircleShape,
+                color = if (isEditMode) ComposeColor(0xFF22C55E) else ComposeColor(0xEE1E2430),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .border(
+                        width = if (isEditMode) 2.dp else 1.5.dp,
+                        color = if (isEditMode) ComposeColor.White else ComposeColor(0x8838BDF8),
+                        shape = CircleShape
+                    )
+                    .clickable {
+                        if (isEditMode) {
+                            saveAndExitEditMode()
+                        } else {
+                            menuExpanded = !menuExpanded
+                        }
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = if (isEditMode) Icons.Default.Check else Icons.Default.Edit,
+                        contentDescription = if (isEditMode) "Save Changes & Return" else "Floating Control Ball",
+                        tint = ComposeColor.White,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
         }
@@ -968,6 +1200,49 @@ class OverlayForegroundService : LifecycleService() {
                     while (y < size.height) {
                         drawLine(ComposeColor(0x28FFFFFF), Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                         y += gridPx
+                    }
+                }
+            }
+
+            // Top Action Bar in Edit Mode
+            Surface(
+                color = ComposeColor(0xEE131720),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(12.dp))
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Edit Mode: Move · Resize · Add Buttons",
+                        color = ComposeColor.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Button(
+                        onClick = { addNewButtonToActiveProfile() },
+                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF334155)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add Button", fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = { saveAndExitEditMode() },
+                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF22C55E)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save & Return", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1135,153 +1410,184 @@ class OverlayForegroundService : LifecycleService() {
 
         override fun onDraw(canvas: AndroidCanvas) {
             super.onDraw(canvas)
-            for (btn in clusterButtons) {
-                val left = btn.xFraction * screenW - clusterLeftPx
-                val top = btn.yFraction * screenH - clusterTopPx
-                val widthPx = btn.widthDp * densityScale
-                val heightPx = btn.heightDp * densityScale
-                rectTmp.set(left, top, left + widthPx, top + heightPx)
+            runCatching {
+                for (btn in clusterButtons) {
+                    val left = btn.xFraction * screenW - clusterLeftPx
+                    val top = btn.yFraction * screenH - clusterTopPx
+                    val widthPx = btn.widthDp * densityScale
+                    val heightPx = btn.heightDp * densityScale
+                    rectTmp.set(left, top, left + widthPx, top + heightPx)
 
-                val isJoystick = btn.actionType == ActionType.JOYSTICK
-                val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true
-                val baseRgb = runCatching { Color.parseColor(btn.bgColorHex) }.getOrDefault(0xFF22252A.toInt())
-                val strokeRgb = runCatching { Color.parseColor(btn.strokeColorHex) }.getOrDefault(0xFF525866.toInt())
+                    val isJoystick = btn.actionType == ActionType.JOYSTICK
+                    val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true
+                    val baseRgb = runCatching { Color.parseColor(btn.bgColorHex) }.getOrDefault(0xFF22252A.toInt())
+                    val strokeRgb = runCatching { Color.parseColor(btn.strokeColorHex) }.getOrDefault(0xFF525866.toInt())
 
-                fillPaint.color = if (isPressed && !isJoystick) {
-                    0x48FFFFFF
-                } else {
-                    applyAlpha(baseRgb, btn.bgOpacity)
-                }
-
-                strokePaint.color = applyAlpha(strokeRgb, 0.55f)
-                strokePaint.strokeWidth = max(1f, btn.strokeWidthDp * densityScale)
-
-                if (isJoystick) {
-                    val cx = rectTmp.centerX()
-                    val cy = rectTmp.centerY()
-                    val radius = min(widthPx, heightPx) / 2f
-                    canvas.drawCircle(cx, cy, radius, fillPaint)
-                    canvas.drawCircle(cx, cy, radius, strokePaint)
-
-                    val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
-                    val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
-                    canvas.drawCircle(cx + knobOffset.x, cy + knobOffset.y, knobRadius, knobPaint)
-                } else {
-                    val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
-                    canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
-                    if (btn.strokeWidthDp > 0f) {
-                        canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, strokePaint)
-                    }
-                    val displayLabel = if (btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true)) {
-                        if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
+                    fillPaint.color = if (isPressed && !isJoystick) {
+                        0x48FFFFFF
                     } else {
-                        btn.label
+                        applyAlpha(baseRgb, btn.bgOpacity)
                     }
-                    val fontMetrics = textPaint.fontMetrics
-                    val textY = rectTmp.centerY() - (fontMetrics.ascent + fontMetrics.descent) / 2f
-                    canvas.drawText(displayLabel, rectTmp.centerX(), textY, textPaint)
+
+                    strokePaint.color = applyAlpha(strokeRgb, 0.55f)
+                    strokePaint.strokeWidth = max(1f, btn.strokeWidthDp * densityScale)
+
+                    if (isJoystick) {
+                        val cx = rectTmp.centerX()
+                        val cy = rectTmp.centerY()
+                        val radius = min(widthPx, heightPx) / 2f
+                        canvas.drawCircle(cx, cy, radius, fillPaint)
+                        canvas.drawCircle(cx, cy, radius, strokePaint)
+
+                        val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
+                        val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
+                        canvas.drawCircle(cx + knobOffset.x, cy + knobOffset.y, knobRadius, knobPaint)
+                    } else {
+                        val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
+                        canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
+                        if (btn.strokeWidthDp > 0f) {
+                            canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, strokePaint)
+                        }
+                        val displayLabel = if (btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true)) {
+                            if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
+                        } else {
+                            btn.label
+                        }
+                        val fontMetrics = textPaint.fontMetrics
+                        val textY = rectTmp.centerY() - (fontMetrics.ascent + fontMetrics.descent) / 2f
+                        canvas.drawText(displayLabel, rectTmp.centerX(), textY, textPaint)
+                    }
                 }
             }
         }
 
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.pointerCount <= 0) return false
-            val swipeThresholdPx = settingsState.swipeThresholdDp * densityScale
-            val actionMasked = event.actionMasked
-            val actionIndex = event.actionIndex
-            if (actionIndex < 0 || actionIndex >= event.pointerCount) return false
-            val pointerId = event.getPointerId(actionIndex)
-
-            when (actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                    val globalX = clusterLeftPx + event.getX(actionIndex)
-                    val globalY = clusterTopPx + event.getY(actionIndex)
-                    val hit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
-                    if (hit != null) {
-                        val isStick = hit.actionType == ActionType.JOYSTICK
-                        pointerMap.put(
-                            pointerId,
-                            PointerTrack(globalX, globalY, hit.id, false, isStick, hit.swipeable)
-                        )
-                        if (isStick) {
-                            updateJoystickMotion(hit, globalX, globalY, screenW, screenH, densityScale)
-                        } else {
-                            triggerButtonDown(hit)
-                        }
-                        invalidate()
-                        return true
-                    }
-                    return pointerMap.size() > 0
+        override fun onDetachedFromWindow() {
+            runCatching {
+                for (i in 0 until pointerMap.size()) {
+                    releaseTrack(pointerMap.valueAt(i))
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    var changed = false
-                    for (i in 0 until event.pointerCount) {
-                        val pid = event.getPointerId(i)
-                        val track = pointerMap.get(pid) ?: continue
-                        val globalX = clusterLeftPx + event.getX(i)
-                        val globalY = clusterTopPx + event.getY(i)
-                        val currentBtn = track.activeButtonId?.let { id ->
-                            clusterButtons.find { it.id == id }
-                        }
-                        if (track.isJoystick && currentBtn != null) {
-                            updateJoystickMotion(currentBtn, globalX, globalY, screenW, screenH, densityScale)
-                            changed = true
-                            continue
-                        }
-                        val dist = hypot(globalX - track.startX, globalY - track.startY)
-                        if (dist >= swipeThresholdPx) {
-                            track.hasSwiped = true
-                        }
-                        if (!track.hasSwiped) continue
-
-                        val nextHit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
-                        if (nextHit == null) {
-                            if (currentBtn != null && (currentBtn.swipeable || track.swipeChainActive)) {
-                                if (currentBtn.triggerMode == TriggerMode.MOMENTARY) {
-                                    triggerButtonUp(currentBtn)
-                                    changed = true
-                                }
-                                track.activeButtonId = null
-                            }
-                            continue
-                        }
-
-                        if (nextHit.id != track.activeButtonId &&
-                            nextHit.actionType != ActionType.JOYSTICK &&
-                            (track.swipeChainActive || currentBtn?.swipeable == true || nextHit.swipeable)
-                        ) {
-                            if (currentBtn != null && currentBtn.triggerMode == TriggerMode.MOMENTARY) {
-                                triggerButtonUp(currentBtn)
-                            }
-                            triggerButtonDown(nextHit)
-                            track.activeButtonId = nextHit.id
-                            changed = true
-                        }
-                    }
-                    if (changed) invalidate()
-                    return pointerMap.size() > 0
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (actionMasked == MotionEvent.ACTION_CANCEL) {
-                        for (i in 0 until pointerMap.size()) {
-                            val track = pointerMap.valueAt(i)
-                            releaseTrack(track)
-                        }
-                        pointerMap.clear()
-                        invalidate()
-                        return true
-                    }
-                    val track = pointerMap.get(pointerId)
-                    if (track != null) {
-                        releaseTrack(track)
-                        pointerMap.remove(pointerId)
-                        invalidate()
-                        return true
-                    }
-                    return false
-                }
+                pointerMap.clear()
             }
-            return false
+            super.onDetachedFromWindow()
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            return runCatching {
+                if (event.pointerCount <= 0) return false
+                val swipeMaster = settingsState.swipeableEnabled
+                val swipeThresholdPx = settingsState.swipeThresholdDp * densityScale
+                val actionMasked = event.actionMasked
+                val actionIndex = event.actionIndex
+                if (actionIndex < 0 || actionIndex >= event.pointerCount) return false
+                val pointerId = event.getPointerId(actionIndex)
+
+                when (actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        val rawX = event.getX(actionIndex)
+                        val rawY = event.getY(actionIndex)
+                        if (!rawX.isFinite() || !rawY.isFinite()) return false
+                        val globalX = clusterLeftPx + rawX
+                        val globalY = clusterTopPx + rawY
+                        val hit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
+                        if (hit != null) {
+                            val isStick = hit.actionType == ActionType.JOYSTICK
+                            pointerMap.put(
+                                pointerId,
+                                PointerTrack(
+                                    startX = globalX,
+                                    startY = globalY,
+                                    activeButtonId = hit.id,
+                                    hasSwiped = false,
+                                    isJoystick = isStick,
+                                    swipeChainActive = swipeMaster && hit.swipeable
+                                )
+                            )
+                            if (isStick) {
+                                updateJoystickMotion(hit, globalX, globalY, screenW, screenH, densityScale)
+                            } else {
+                                triggerButtonDown(hit)
+                            }
+                            invalidate()
+                            return true
+                        }
+                        return pointerMap.size() > 0
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        var changed = false
+                        for (i in 0 until event.pointerCount) {
+                            val pid = event.getPointerId(i)
+                            val track = pointerMap.get(pid) ?: continue
+                            val rawX = event.getX(i)
+                            val rawY = event.getY(i)
+                            if (!rawX.isFinite() || !rawY.isFinite()) continue
+                            val globalX = clusterLeftPx + rawX
+                            val globalY = clusterTopPx + rawY
+                            val currentBtn = track.activeButtonId?.let { id ->
+                                clusterButtons.find { it.id == id }
+                            }
+                            if (track.isJoystick && currentBtn != null) {
+                                updateJoystickMotion(currentBtn, globalX, globalY, screenW, screenH, densityScale)
+                                changed = true
+                                continue
+                            }
+                            if (!swipeMaster) {
+                                // Swipeable disabled globally: stay latched cleanly to the initial button
+                                continue
+                            }
+                            val dist = hypot(globalX - track.startX, globalY - track.startY)
+                            if (dist >= swipeThresholdPx) {
+                                track.hasSwiped = true
+                            }
+                            if (!track.hasSwiped) continue
+
+                            val nextHit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
+                            if (nextHit == null) {
+                                if (currentBtn != null && (currentBtn.swipeable || track.swipeChainActive)) {
+                                    if (currentBtn.triggerMode == TriggerMode.MOMENTARY) {
+                                        triggerButtonUp(currentBtn)
+                                        changed = true
+                                    }
+                                    track.activeButtonId = null
+                                }
+                                continue
+                            }
+
+                            if (nextHit.id != track.activeButtonId &&
+                                nextHit.actionType != ActionType.JOYSTICK &&
+                                (track.swipeChainActive || currentBtn?.swipeable == true || nextHit.swipeable)
+                            ) {
+                                if (currentBtn != null && currentBtn.triggerMode == TriggerMode.MOMENTARY) {
+                                    triggerButtonUp(currentBtn)
+                                }
+                                triggerButtonDown(nextHit)
+                                track.activeButtonId = nextHit.id
+                                changed = true
+                            }
+                        }
+                        if (changed) invalidate()
+                        return pointerMap.size() > 0
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (actionMasked == MotionEvent.ACTION_CANCEL) {
+                            for (i in 0 until pointerMap.size()) {
+                                releaseTrack(pointerMap.valueAt(i))
+                            }
+                            pointerMap.clear()
+                            invalidate()
+                            return true
+                        }
+                        val track = pointerMap.get(pointerId)
+                        if (track != null) {
+                            releaseTrack(track)
+                            pointerMap.remove(pointerId)
+                            invalidate()
+                            return true
+                        }
+                        return false
+                    }
+                }
+                false
+            }.getOrDefault(false)
         }
 
         private fun releaseTrack(track: PointerTrack) {
@@ -1404,27 +1710,29 @@ class OverlayForegroundService : LifecycleService() {
     }
 
     private fun dispatchButtonInput(btn: ControlButtonData, isDown: Boolean) {
-        when (btn.actionType) {
-            ActionType.KEY -> injector.dispatchKey(btn.keyCode, isDown, settingsState.preferShizuku)
-            ActionType.MOUSE_BUTTON -> {
-                val targetX = if (isVirtualCursorEnabled) virtualCursorPos.x else screenSizeState.first * 0.5f
-                val targetY = if (isVirtualCursorEnabled) virtualCursorPos.y else screenSizeState.second * 0.5f
-                injector.dispatchMouseButton(
-                    button = btn.mouseButton,
-                    isDown = isDown,
-                    screenX = targetX,
-                    screenY = targetY,
-                    preferShizuku = settingsState.preferShizuku
-                )
-            }
-            ActionType.MACRO -> {
-                if (isDown) {
-                    launchMacroSequence(btn)
-                } else if (btn.macroLoopWhileHeld) {
-                    activeMacroJobs.remove(btn.id)?.cancel()
+        runCatching {
+            when (btn.actionType) {
+                ActionType.KEY -> injector.dispatchKey(btn.keyCode, isDown, settingsState.preferShizuku)
+                ActionType.MOUSE_BUTTON -> {
+                    val targetX = if (isVirtualCursorEnabled) virtualCursorPos.x else screenSizeState.first * 0.5f
+                    val targetY = if (isVirtualCursorEnabled) virtualCursorPos.y else screenSizeState.second * 0.5f
+                    injector.dispatchMouseButton(
+                        button = btn.mouseButton,
+                        isDown = isDown,
+                        screenX = targetX,
+                        screenY = targetY,
+                        preferShizuku = settingsState.preferShizuku
+                    )
                 }
+                ActionType.MACRO -> {
+                    if (isDown) {
+                        launchMacroSequence(btn)
+                    } else if (btn.macroLoopWhileHeld) {
+                        activeMacroJobs.remove(btn.id)?.cancel()
+                    }
+                }
+                ActionType.JOYSTICK, ActionType.SPECIAL_CURSOR, ActionType.SPECIAL_MENU -> Unit
             }
-            ActionType.JOYSTICK, ActionType.SPECIAL_CURSOR, ActionType.SPECIAL_MENU -> Unit
         }
     }
 
@@ -1627,6 +1935,21 @@ class OverlayForegroundService : LifecycleService() {
         }
     }
 
+    private fun launchTargetAppFromService(packageName: String) {
+        if (packageName.isBlank()) return
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        }
+        if (launchIntent != null) {
+            runCatching { startActivity(launchIntent) }
+        }
+    }
+
+    private fun updateNotificationText() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { nm.notify(NOTIFICATION_ID, buildNotification()) }
+    }
+
     private fun buildNotification(): Notification {
         val channelId = "bedrockpad_overlay_channel"
         val nm = getSystemService(NotificationManager::class.java)
@@ -1653,9 +1976,20 @@ class OverlayForegroundService : LifecycleService() {
             pendingFlags
         )
 
+        val activeLabel = settingsState.selectedApps
+            .find { it.packageName == settingsState.activeAppPackage }
+            ?.label
+            ?: settingsState.activeAppPackage.takeIf { it.isNotBlank() }
+
+        val contentText = if (activeLabel != null) {
+            "Virtual controls running over $activeLabel"
+        } else {
+            "Floating virtual controls active"
+        }
+
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("BedrockPad Overlay Active")
-            .setContentText("Virtual Java-style controls running over Minecraft")
+            .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)

@@ -1,15 +1,27 @@
-import { ControlButtonData, ControlProfile, GlobalSettings, KeyOption, MacroStep, PermissionChecklistState } from '../types/controls';
+import { ControlButtonData, ControlProfile, GlobalSettings, KeyOption, LaunchAppTarget, MacroStep, PermissionChecklistState } from '../types/controls';
+
+export const ANDROID_APP_PRESETS: LaunchAppTarget[] = [
+  { packageName: 'com.mojang.minecraftpe', label: 'Minecraft' },
+  { packageName: 'net.kdt.pojavlaunch', label: 'PojavLauncher' },
+  { packageName: 'com.mojang.minecraftbeta', label: 'Minecraft Preview' },
+  { packageName: 'com.and.games505.TerrariaPaid', label: 'Terraria' },
+  { packageName: 'com.roblox.client', label: 'Roblox' },
+  { packageName: 'com.discord', label: 'Discord' },
+];
 
 export const DEFAULT_SETTINGS: GlobalSettings = {
   cameraSensitivity: 1.0,
   axisMultiplierX: 1.0,
   axisMultiplierY: 1.0,
   swipeThresholdDp: 12,
+  swipeableEnabled: true,
   gridSnapEnabled: true,
   gridSizeDp: 16,
   virtualCursorSpeed: 1.4,
   virtualCursorSizeDp: 24,
   preferShizuku: true,
+  selectedApps: [ANDROID_APP_PRESETS[0]],
+  activeAppPackage: ANDROID_APP_PRESETS[0].packageName,
 };
 
 export const DEFAULT_PERMISSIONS: PermissionChecklistState = {
@@ -17,6 +29,7 @@ export const DEFAULT_PERMISSIONS: PermissionChecklistState = {
   shizukuRunning: true,
   shizukuGranted: true,
   accessibilityEnabled: true,
+  batteryUnrestricted: true,
 };
 
 export const KEY_CODE_CATALOG: KeyOption[] = [

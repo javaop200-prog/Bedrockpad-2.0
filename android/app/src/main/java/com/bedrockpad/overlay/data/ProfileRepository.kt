@@ -74,13 +74,32 @@ class ProfileRepository(private val context: Context) {
         prefs[Keys.ACTIVE_PROFILE_ID]?.takeIf { it.isNotBlank() } ?: DefaultProfiles.presets().first().id
     }
 
+    private fun sanitizeSettings(settings: GlobalSettings): GlobalSettings {
+        val cleanedApps = settings.selectedApps
+            .mapNotNull { app ->
+                val pkg = app.packageName.trim()
+                if (pkg.isBlank()) null else app.copy(packageName = pkg, label = app.label.trim().ifBlank { pkg })
+            }
+            .distinctBy { it.packageName }
+        return settings.copy(
+            cameraSensitivity = settings.cameraSensitivity.takeIf { it.isFinite() }?.coerceIn(0.1f, 5.0f) ?: 1.0f,
+            axisMultiplierX = settings.axisMultiplierX.takeIf { it.isFinite() }?.coerceIn(0.3f, 2.5f) ?: 1.0f,
+            axisMultiplierY = settings.axisMultiplierY.takeIf { it.isFinite() }?.coerceIn(0.3f, 2.5f) ?: 1.0f,
+            swipeThresholdDp = settings.swipeThresholdDp.takeIf { it.isFinite() }?.coerceIn(4f, 36f) ?: 12f,
+            virtualCursorSpeed = settings.virtualCursorSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.5f) ?: 1.4f,
+            virtualCursorSizeDp = settings.virtualCursorSizeDp.takeIf { it.isFinite() }?.coerceIn(14f, 42f) ?: 24f,
+            selectedApps = cleanedApps,
+            activeAppPackage = settings.activeAppPackage.trim()
+        )
+    }
+
     val settingsFlow: Flow<GlobalSettings> = context.bedrockDataStore.data.map { prefs ->
         val raw = prefs[Keys.SETTINGS_JSON]
         if (raw.isNullOrBlank()) {
             GlobalSettings()
         } else {
             runCatching {
-                ControlJsonSerializer.json.decodeFromString<GlobalSettings>(raw)
+                sanitizeSettings(ControlJsonSerializer.json.decodeFromString<GlobalSettings>(raw))
             }.getOrElse { GlobalSettings() }
         }
     }
@@ -98,8 +117,9 @@ class ProfileRepository(private val context: Context) {
     }
 
     suspend fun saveSettings(settings: GlobalSettings) {
+        val cleaned = sanitizeSettings(settings)
         context.bedrockDataStore.edit { prefs ->
-            prefs[Keys.SETTINGS_JSON] = ControlJsonSerializer.json.encodeToString(settings)
+            prefs[Keys.SETTINGS_JSON] = ControlJsonSerializer.json.encodeToString(cleaned)
         }
     }
 

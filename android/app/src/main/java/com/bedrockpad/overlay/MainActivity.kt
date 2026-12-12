@@ -1,36 +1,43 @@
 package com.bedrockpad.overlay
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.bedrockpad.overlay.data.ProfileRepository
 import com.bedrockpad.overlay.input.InputInjector
 import com.bedrockpad.overlay.model.ControlJsonSerializer
 import com.bedrockpad.overlay.model.ControlProfile
 import com.bedrockpad.overlay.model.DefaultProfiles
 import com.bedrockpad.overlay.model.GlobalSettings
+import com.bedrockpad.overlay.model.LaunchAppTarget
 import com.bedrockpad.overlay.service.BedrockAccessibilityService
 import com.bedrockpad.overlay.service.OverlayForegroundService
 import com.bedrockpad.overlay.ui.HomeDashboardScreen
 import com.bedrockpad.overlay.ui.theme.BedrockPadTheme
-import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
@@ -91,18 +98,31 @@ class MainActivity : ComponentActivity() {
                 val profiles by repository.profilesFlow.collectAsState(initial = DefaultProfiles.presets())
                 val activeProfileId by repository.activeProfileIdFlow.collectAsState(initial = DefaultProfiles.presets().first().id)
                 val settings by repository.settingsFlow.collectAsState(initial = GlobalSettings())
+                var installedApps by remember { mutableStateOf<List<LaunchAppTarget>>(emptyList()) }
+
+                LaunchedEffect(Unit) {
+                    installedApps = queryLaunchableApps()
+                }
 
                 val tick = permissionRefreshTick
                 val hasOverlay = remember(tick) { Settings.canDrawOverlays(this) }
                 val shizukuAvailable = remember(tick) { InputInjector.isShizukuAvailable() }
                 val shizukuGranted = remember(tick) { InputInjector.isShizukuGranted() }
                 val accessibilityEnabled = remember(tick) { BedrockAccessibilityService.instance != null }
+                val batteryUnrestricted = remember(tick) {
+                    runCatching {
+                        (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                            ?.isIgnoringBatteryOptimizations(packageName) == true
+                    }.getOrDefault(false)
+                }
 
                 HomeDashboardScreen(
                     hasOverlayPermission = hasOverlay,
                     isShizukuAvailable = shizukuAvailable,
                     isShizukuGranted = shizukuGranted,
                     isAccessibilityEnabled = accessibilityEnabled,
+                    isBatteryUnrestricted = batteryUnrestricted,
+                    installedApps = installedApps,
                     profiles = profiles,
                     activeProfileId = activeProfileId,
                     settings = settings,
@@ -132,6 +152,30 @@ class MainActivity : ComponentActivity() {
                         runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                             .onFailure { Toast.makeText(this, "Open Android Settings > Accessibility", Toast.LENGTH_SHORT).show() }
                     },
+                    onRequestBatteryUnrestricted = {
+                        val direct = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName")
+                        )
+                        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        runCatching { startActivity(direct) }
+                            .onFailure {
+                                runCatching { startActivity(fallback) }
+                                    .onFailure {
+                                        Toast.makeText(this, "Open App Info > Battery > Unrestricted", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                    },
+                    onOpenAppInfoSettings = {
+                        val infoIntent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                        runCatching { startActivity(infoIntent) }
+                            .onFailure {
+                                Toast.makeText(this, "Open Android Settings > Apps > BedrockPad", Toast.LENGTH_SHORT).show()
+                            }
+                    },
                     onSelectProfile = { id -> scope.launch { repository.setActiveProfileId(id) } },
                     onCreateProfile = { scope.launch { repository.createProfile("Custom ${profiles.size + 1}") } },
                     onDuplicateProfile = { id -> scope.launch { repository.duplicateProfile(id) } },
@@ -149,7 +193,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onUpdateSettings = { next -> scope.launch { repository.saveSettings(next) } },
-                    onLaunchOverlayAndMinecraft = { launchOverlayAndMinecraft() }
+                    onLaunchOverlayAndApp = { pkg -> launchOverlayAndApp(pkg) }
                 )
             }
         }
@@ -165,7 +209,30 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun launchOverlayAndMinecraft() {
+    private suspend fun queryLaunchableApps(): List<LaunchAppTarget> = withContext(Dispatchers.IO) {
+        runCatching {
+            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(mainIntent, 0)
+            }
+            resolveInfos
+                .mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                    if (pkg == packageName) return@mapNotNull null
+                    val label = ri.loadLabel(packageManager)?.toString()?.trim()?.ifBlank { pkg } ?: pkg
+                    LaunchAppTarget(packageName = pkg, label = label)
+                }
+                .distinctBy { it.packageName }
+                .sortedBy { it.label.lowercase() }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun launchOverlayAndApp(targetPackage: String) {
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Grant 'Display over other apps' first", Toast.LENGTH_SHORT).show()
             return
@@ -188,15 +255,21 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val mcIntent = packageManager.getLaunchIntentForPackage("com.mojang.minecraftpe")
-        if (mcIntent != null) {
-            mcIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { startActivity(mcIntent) }
+        val pkg = targetPackage.trim()
+        if (pkg.isBlank()) {
+            Toast.makeText(this, "Overlay started — switch to any app", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            runCatching { startActivity(launchIntent) }
                 .onFailure {
-                    Toast.makeText(this, "Overlay started; open Minecraft manually", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Overlay started; open app manually", Toast.LENGTH_LONG).show()
                 }
         } else {
-            Toast.makeText(this, "Overlay started (Minecraft Bedrock not installed)", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Overlay started ($pkg not installed)", Toast.LENGTH_LONG).show()
         }
     }
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  Check,
   Copy,
   Download,
   Edit3,
@@ -62,6 +63,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   onExportJson,
 }) => {
   const [isEditMode, setIsEditMode] = useState(false);
+  const [showSideMenu, setShowSideMenu] = useState(false);
   const [isHudVisible, setIsHudVisible] = useState(true);
   const [isVirtualCursorOn, setIsVirtualCursorOn] = useState(false);
   const [isOnScreenKeyboardOn, setIsOnScreenKeyboardOn] = useState(false);
@@ -314,7 +316,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
         const wasLatched = Boolean(latchedIds[hit.id]);
         setLatchedIds((prev) => ({ ...prev, [hit.id]: !wasLatched }));
         dispatchButtonEvent(hit, !wasLatched);
-        if (hit.swipeable) {
+        if (settings.swipeableEnabled && hit.swipeable) {
           dragStateRef.current = {
             mode: 'play-swipe',
             startClientX: e.clientX,
@@ -334,7 +336,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
         startClientX: e.clientX,
         startClientY: e.clientY,
         activeSwipeButtonId: hit.id,
-        swipeChainActive: hit.swipeable,
+        swipeChainActive: settings.swipeableEnabled && hit.swipeable,
       };
       e.currentTarget.setPointerCapture(e.pointerId);
     } else if (isVirtualCursorOn) {
@@ -410,7 +412,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
         CANVAS_H,
         distDp,
         settings.swipeThresholdDp,
-        Boolean(drag.swipeChainActive)
+        Boolean(drag.swipeChainActive),
+        settings.swipeableEnabled
       );
 
       if (transition.releasedButton) {
@@ -597,8 +600,10 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
             Interactive Overlay Studio
           </h1>
           <p className="text-xs text-slate-400">
-            Active Profile: {activeProfile.name} · Backend:{' '}
-            {activeBackend === 'shizuku' ? 'Shizuku' : 'Accessibility Fallback'} · Sensitivity:{' '}
+            Active Profile: {activeProfile.name} · Target:{' '}
+            {settings.selectedApps.find((a) => a.packageName === settings.activeAppPackage)?.label ??
+              (settings.activeAppPackage || 'Overlay Only')}{' '}
+            · Backend: {activeBackend === 'shizuku' ? 'Shizuku' : 'Accessibility Fallback'} · Sensitivity:{' '}
             {settings.cameraSensitivity.toFixed(1)}x
           </p>
         </div>
@@ -714,66 +719,145 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                 />
               )}
 
-              {/* Floating "Control Editor / Toggle" Menu Icon Bar (PojavLauncher Cogwheel Context Bar) */}
+              {/* Floating Ball on the Side */}
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute left-1/2 top-2.5 z-30 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-white/15 bg-[#22252A]/85 px-2 py-1 backdrop-blur-sm"
+                className="absolute right-3 top-1/2 z-30 flex -translate-y-1/2 items-center gap-2 select-none"
               >
+                {/* Side Action Drawer */}
+                {showSideMenu && !isEditMode && (
+                  <div className="flex flex-col gap-1 rounded-xl border border-white/15 bg-[#131720]/95 p-2 shadow-2xl backdrop-blur-md min-w-[190px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsEditMode(true);
+                        setShowSideMenu(false);
+                      }}
+                      className="flex items-center gap-2 rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer text-left"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Enable Edit Mode
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addCustomButton();
+                        setShowSideMenu(false);
+                      }}
+                      className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                      Add New Button
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateSettings({ ...settings, swipeableEnabled: !settings.swipeableEnabled });
+                      }}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
+                        Swipeable
+                      </span>
+                      <span className={`font-bold ${settings.swipeableEnabled ? 'text-emerald-400' : 'text-slate-400'}`}>
+                        {settings.swipeableEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsVirtualCursorOn((v) => !v)}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <MousePointer2 className="h-3.5 w-3.5 text-slate-400" />
+                        Virtual Mouse
+                      </span>
+                      <span className={`font-bold ${isVirtualCursorOn ? 'text-sky-300' : 'text-slate-400'}`}>
+                        {isVirtualCursorOn ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsOnScreenKeyboardOn((v) => !v)}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Keyboard className="h-3.5 w-3.5 text-slate-400" />
+                        Keyboard (IME)
+                      </span>
+                      <span className={`font-bold ${isOnScreenKeyboardOn ? 'text-amber-300' : 'text-slate-400'}`}>
+                        {isOnScreenKeyboardOn ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsHudVisible((v) => !v)}
+                      className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
+                    >
+                      {isHudVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                      {isHudVisible ? 'Hide HUD' : 'Show HUD'}
+                    </button>
+                  </div>
+                )}
+
+                {/* Circular Floating Ball Button */}
                 <button
                   type="button"
-                  onClick={() => setIsEditMode((v) => !v)}
-                  aria-label={isEditMode ? 'Lock Controls' : 'Unlock Edit Mode'}
-                  title={isEditMode ? 'Lock Controls' : 'Edit Mode'}
-                  className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer sm:px-2.5 sm:text-xs ${
+                  data-testid="side-floating-ball"
+                  onClick={() => {
+                    if (isEditMode) {
+                      setIsEditMode(false);
+                      setSelectedButtonId(null);
+                    } else {
+                      setIsEditMode(true);
+                      setShowSideMenu(false);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setShowSideMenu((v) => !v);
+                  }}
+                  aria-label={isEditMode ? 'Save and return to normal use' : 'Enable Edit Mode'}
+                  title={isEditMode ? 'Click to Save Changes & Return to normal play' : 'Click to Enable Edit Mode (Resize, move, add buttons)'}
+                  className={`relative flex h-12 w-12 items-center justify-center rounded-full shadow-2xl transition-all duration-200 cursor-pointer ${
                     isEditMode
-                      ? 'bg-sky-400 text-slate-950'
-                      : 'text-slate-100 hover:bg-white/10'
+                      ? 'bg-emerald-500 text-slate-950 ring-4 ring-emerald-400/40 hover:bg-emerald-400 scale-105'
+                      : 'border-2 border-sky-400/60 bg-[#141A24]/92 text-sky-300 hover:border-sky-400 hover:scale-105'
                   }`}
                 >
-                  <Settings className="h-3.5 w-3.5" />
-                  {isEditMode ? <Unlock className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                  {isEditMode ? 'Editing' : 'Locked'}
+                  {isEditMode ? (
+                    <Check className="h-6 w-6 stroke-[2.5]" />
+                  ) : (
+                    <Edit3 className="h-5 w-5" />
+                  )}
+                  <span
+                    className={`absolute -bottom-1 rounded-full px-1.5 text-[9px] font-bold tracking-wider ${
+                      isEditMode ? 'bg-slate-950 text-emerald-300' : 'bg-sky-500 text-slate-950'
+                    }`}
+                  >
+                    {isEditMode ? 'SAVE' : 'EDIT'}
+                  </span>
                 </button>
+              </div>
 
-                <button
-                  type="button"
-                  onClick={() => setIsHudVisible((v) => !v)}
-                  aria-label={isHudVisible ? 'Hide HUD' : 'Show HUD'}
-                  title={isHudVisible ? 'Hide HUD' : 'Show HUD'}
-                  className="rounded-lg p-1.5 text-slate-200 hover:bg-white/10 cursor-pointer"
+              {/* Edit Mode Top Toolbar */}
+              {isEditMode && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="absolute left-1/2 top-2.5 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-white/15 bg-[#131720]/90 px-3 py-1.5 shadow-xl backdrop-blur-md"
                 >
-                  {isHudVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsVirtualCursorOn((v) => !v)}
-                  aria-label="Toggle Virtual Mouse Cursor"
-                  title="Virtual Mouse Cursor"
-                  className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
-                    isVirtualCursorOn
-                      ? 'bg-sky-500/25 text-sky-300'
-                      : 'text-slate-200 hover:bg-white/10'
-                  }`}
-                >
-                  <MousePointer2 className="h-3.5 w-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsOnScreenKeyboardOn((v) => !v)}
-                  aria-label="Toggle On-Screen Keyboard"
-                  title="Test Over On-Screen Keyboard (IME)"
-                  className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
-                    isOnScreenKeyboardOn
-                      ? 'bg-amber-500/25 text-amber-300'
-                      : 'text-slate-200 hover:bg-white/10'
-                  }`}
-                >
-                  <Keyboard className="h-3.5 w-3.5" />
-                </button>
-
-                {isEditMode && (
+                  <span className="text-[11px] font-medium text-slate-200 hidden sm:inline">
+                    Edit Mode: Drag to move · Tap to resize
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addCustomButton}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202C] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3 text-emerald-400" />
+                    Add Button
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -782,18 +866,28 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                         gridSnapEnabled: !settings.gridSnapEnabled,
                       })
                     }
-                    aria-label="Toggle Grid Snap"
-                    title="Grid Snapping"
-                    className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                    className={`rounded-lg px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
                       settings.gridSnapEnabled
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'text-slate-300 hover:bg-white/10'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'border border-white/10 text-slate-400 hover:bg-white/10'
                     }`}
                   >
-                    <Grid className="h-3.5 w-3.5" />
+                    <Grid className="h-3 w-3 inline mr-1" />
+                    Grid Snap
                   </button>
-                )}
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditMode(false);
+                      setSelectedButtonId(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1 text-xs font-bold text-slate-950 hover:bg-emerald-400 cursor-pointer shadow-md"
+                  >
+                    <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+                    Save &amp; Return
+                  </button>
+                </div>
+              )}
 
               {/* Simulated Android On-Screen Keyboard (IME) layer beneath floating overlay buttons */}
               {isOnScreenKeyboardOn && (

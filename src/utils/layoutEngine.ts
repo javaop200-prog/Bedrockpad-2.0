@@ -72,9 +72,10 @@ export function resolveSwipeTransition(
   canvasHeightPx: number,
   swipeDistancePx: number,
   swipeThresholdDp: number,
-  swipeChainActive = false
+  swipeChainActive = false,
+  globalSwipeableEnabled = true
 ): SwipeTransitionResult {
-  if (swipeDistancePx < swipeThresholdDp) {
+  if (!globalSwipeableEnabled || swipeDistancePx < swipeThresholdDp) {
     return {
       releasedButton: null,
       pressedButton: null,
@@ -384,7 +385,8 @@ export function computeTouchClusters(
   screenW: number,
   screenH: number,
   densityScale = 1,
-  adjacencyGapDp = 28
+  adjacencyGapDp = 28,
+  globalSwipeableEnabled = true
 ): TouchClusterWindow[] {
   if (buttons.length === 0) return [];
   const gapPx = adjacencyGapDp * densityScale;
@@ -414,6 +416,7 @@ export function computeTouchClusters(
   const clusters: TouchClusterWindow[] = [];
 
   const canSwipeMerge = (a: RectBox, b: RectBox): boolean => {
+    if (!globalSwipeableEnabled) return false;
     if (a.btn.actionType === 'joystick' || b.btn.actionType === 'joystick') return false;
     if (!a.btn.swipeable && !b.btn.swipeable) return false;
     const sameGroup = Boolean(a.btn.swipeGroup) && a.btn.swipeGroup === b.btn.swipeGroup;

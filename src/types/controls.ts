@@ -42,16 +42,24 @@ export interface ControlButtonData {
   macroLoopWhileHeld?: boolean;
 }
 
+export interface LaunchAppTarget {
+  packageName: string;
+  label: string;
+}
+
 export interface GlobalSettings {
   cameraSensitivity: number;
   axisMultiplierX: number;
   axisMultiplierY: number;
   swipeThresholdDp: number;
+  swipeableEnabled: boolean;
   gridSnapEnabled: boolean;
   gridSizeDp: number;
   virtualCursorSpeed: number;
   virtualCursorSizeDp: number;
   preferShizuku: boolean;
+  selectedApps: LaunchAppTarget[];
+  activeAppPackage: string;
 }
 
 export interface ControlProfile {
@@ -74,6 +82,7 @@ export interface PermissionChecklistState {
   shizukuRunning: boolean;
   shizukuGranted: boolean;
   accessibilityEnabled: boolean;
+  batteryUnrestricted: boolean;
 }
 
 export interface KeyOption {

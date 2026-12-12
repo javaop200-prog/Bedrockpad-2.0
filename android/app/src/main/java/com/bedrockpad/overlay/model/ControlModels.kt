@@ -71,16 +71,30 @@ data class ControlButtonData(
 )
 
 @Serializable
+data class LaunchAppTarget(
+    val packageName: String,
+    val label: String
+)
+
+@Serializable
 data class GlobalSettings(
     val cameraSensitivity: Float = 1.0f,
     val axisMultiplierX: Float = 1.0f,
     val axisMultiplierY: Float = 1.0f,
     val swipeThresholdDp: Float = 12f,
+    val swipeableEnabled: Boolean = true,
     val gridSnapEnabled: Boolean = true,
     val gridSizeDp: Int = 16,
     val virtualCursorSpeed: Float = 1.4f,
     val virtualCursorSizeDp: Float = 24f,
-    val preferShizuku: Boolean = true
+    val preferShizuku: Boolean = true,
+    val selectedApps: List<LaunchAppTarget> = listOf(
+        LaunchAppTarget(
+            packageName = "com.mojang.minecraftpe",
+            label = "Minecraft"
+        )
+    ),
+    val activeAppPackage: String = "com.mojang.minecraftpe"
 )
 
 @Serializable

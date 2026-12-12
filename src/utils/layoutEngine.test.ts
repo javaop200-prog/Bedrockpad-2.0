@@ -336,5 +336,32 @@ test('computeTouchClusters merges hotbar swipeable keys while keeping joystick a
   const kbCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'pv_kb'));
   assert.ok(kbCluster);
   assert.equal(kbCluster.buttons.length, 1);
+
+  const isolatedClusters = computeTouchClusters(pvp.buttons, 920, 518, 1, 28, false);
+  assert.equal(isolatedClusters.length, pvp.buttons.length);
 });
+
+test('resolveSwipeTransition keeps button latched when globalSwipeableEnabled is false', () => {
+  const pvp = PRESET_PROFILES[0];
+  const slot2 = pvp.buttons.find((b) => b.id === 'hotbar_2')!;
+  const canvasW = 920;
+  const canvasH = 518;
+
+  const locked = resolveSwipeTransition(
+    pvp.buttons,
+    'hotbar_1',
+    slot2.xFraction * canvasW + 12,
+    slot2.yFraction * canvasH + 12,
+    canvasW,
+    canvasH,
+    36,
+    12,
+    true,
+    false
+  );
+  assert.equal(locked.releasedButton, null);
+  assert.equal(locked.pressedButton, null);
+  assert.equal(locked.nextActiveButtonId, 'hotbar_1');
+});
+
 

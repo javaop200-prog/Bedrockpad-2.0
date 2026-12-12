@@ -51,7 +51,22 @@ function loadInitialSettings(): GlobalSettings {
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (raw) {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw);
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsed,
+        selectedApps: Array.isArray(parsed.selectedApps)
+          ? parsed.selectedApps
+          : DEFAULT_SETTINGS.selectedApps,
+        activeAppPackage:
+          typeof parsed.activeAppPackage === 'string'
+            ? parsed.activeAppPackage
+            : DEFAULT_SETTINGS.activeAppPackage,
+        swipeableEnabled:
+          typeof parsed.swipeableEnabled === 'boolean'
+            ? parsed.swipeableEnabled
+            : DEFAULT_SETTINGS.swipeableEnabled,
+      };
     }
   } catch {
     // ignore storage errors
@@ -184,8 +199,11 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleLaunchOverlay = () => {
+  const handleLaunchOverlay = (targetPackage?: string) => {
     if (!permissions.overlayGranted) return;
+    if (typeof targetPackage === 'string') {
+      setSettings((prev) => ({ ...prev, activeAppPackage: targetPackage }));
+    }
     setActiveSection('studio');
   };
 
@@ -194,7 +212,7 @@ export default function App() {
       <TopBar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
-        onQuickLaunch={handleLaunchOverlay}
+        onQuickLaunch={() => handleLaunchOverlay()}
       />
 
       <main>
@@ -216,7 +234,7 @@ export default function App() {
             onImportJsonText={handleImportJsonText}
             onExportProfileJson={handleExportProfileJson}
             onUpdateSettings={setSettings}
-            onLaunchOverlayAndMinecraft={handleLaunchOverlay}
+            onLaunchOverlayAndApp={handleLaunchOverlay}
             importError={importError}
             importNotice={importNotice}
           />

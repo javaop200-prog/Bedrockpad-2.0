@@ -46,7 +46,11 @@ class ShizukuInputBackend : InputBackend {
         val granted = runCatching {
             Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
-        if (!granted) return null
+        if (!granted) {
+            shellProcess = null
+            shellWriter = null
+            return null
+        }
 
         val currentProc = shellProcess
         if (currentProc != null && currentProc.isAlive && shellWriter != null) {
@@ -61,12 +65,11 @@ class ShizukuInputBackend : InputBackend {
             ).apply { isAccessible = true }
             val proc = method.invoke(null, arrayOf("sh"), null, null) as Process
             shellProcess = proc
-            // Drain stdout & stderr so shell pipes never fill up and stall input commands
             ioScope.launch {
-                runCatching { proc.inputStream.bufferedReader().forEachLine { } }
+                runCatching { proc.inputStream.bufferedReader().use { r -> r.forEachLine { } } }
             }
             ioScope.launch {
-                runCatching { proc.errorStream.bufferedReader().forEachLine { } }
+                runCatching { proc.errorStream.bufferedReader().use { r -> r.forEachLine { } } }
             }
             OutputStreamWriter(proc.outputStream).also { shellWriter = it }
         }.getOrNull()
@@ -79,7 +82,7 @@ class ShizukuInputBackend : InputBackend {
                 runCatching {
                     injectViaAndroidInputManager(buildKeyEvent(keyCode, isDown, metaState))
                 }.onFailure { err ->
-                    if (err is SecurityException) {
+                    if (err is SecurityException || err is IllegalStateException) {
                         inputManagerPermitted.set(false)
                     }
                 }.getOrDefault(false)
@@ -93,6 +96,7 @@ class ShizukuInputBackend : InputBackend {
                     writer.write("input keyevent $keyCode\n")
                     writer.flush()
                 }.onFailure {
+                    runCatching { shellProcess?.destroy() }
                     shellProcess = null
                     shellWriter = null
                 }
@@ -101,6 +105,7 @@ class ShizukuInputBackend : InputBackend {
     }
 
     override fun sendMouseButton(button: Int, isDown: Boolean, screenX: Float, screenY: Float) {
+        if (!screenX.isFinite() || !screenY.isFinite()) return
         ioScope.launch {
             val injectedDirectly = if (inputManagerPermitted.get()) {
                 runCatching {
@@ -116,11 +121,13 @@ class ShizukuInputBackend : InputBackend {
                     ).apply {
                         source = InputDevice.SOURCE_MOUSE
                     }
-                    val result = injectViaAndroidInputManager(ev)
-                    ev.recycle()
-                    result
+                    try {
+                        injectViaAndroidInputManager(ev)
+                    } finally {
+                        ev.recycle()
+                    }
                 }.onFailure { err ->
-                    if (err is SecurityException) {
+                    if (err is SecurityException || err is IllegalStateException) {
                         inputManagerPermitted.set(false)
                     }
                 }.getOrDefault(false)
@@ -134,6 +141,7 @@ class ShizukuInputBackend : InputBackend {
                     writer.write("input tap ${screenX.toInt().coerceAtLeast(1)} ${screenY.toInt().coerceAtLeast(1)}\n")
                     writer.flush()
                 }.onFailure {
+                    runCatching { shellProcess?.destroy() }
                     shellProcess = null
                     shellWriter = null
                 }
@@ -143,6 +151,7 @@ class ShizukuInputBackend : InputBackend {
 
     override fun sendMouseMove(deltaX: Float, deltaY: Float, absX: Float, absY: Float) {
         if (!inputManagerPermitted.get()) return
+        if (!absX.isFinite() || !absY.isFinite()) return
         ioScope.launch {
             runCatching {
                 val now = SystemClock.uptimeMillis()
@@ -156,10 +165,13 @@ class ShizukuInputBackend : InputBackend {
                 ).apply {
                     source = InputDevice.SOURCE_MOUSE
                 }
-                injectViaAndroidInputManager(ev)
-                ev.recycle()
+                try {
+                    injectViaAndroidInputManager(ev)
+                } finally {
+                    ev.recycle()
+                }
             }.onFailure { err ->
-                if (err is SecurityException) {
+                if (err is SecurityException || err is IllegalStateException) {
                     inputManagerPermitted.set(false)
                 }
             }
