@@ -84,7 +84,10 @@ class BedrockAccessibilityService : AccessibilityService() {
             0,
             KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE
         )
-        return runCatching { ic.sendKeyEvent(event) }.getOrDefault(false)
+        return runCatching {
+            ic.sendKeyEvent(event)
+            true
+        }.getOrDefault(false)
     }
 
     private fun currentBounds(): Pair<Float, Float> {

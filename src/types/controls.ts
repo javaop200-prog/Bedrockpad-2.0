@@ -100,12 +100,25 @@ export interface PermissionChecklistState {
   batteryUnrestricted: boolean;
 }
 
+export type KeyCategory =
+  | 'letters'
+  | 'numbers'
+  | 'functions'
+  | 'modifiers'
+  | 'navigation'
+  | 'symbols'
+  | 'numpad'
+  | 'mouse_special';
+
 export interface KeyOption {
   label: string;
+  shortLabel: string;
   keyCode: number;
   keyCodeName: string;
   actionType: ActionType;
   mouseButton: number;
+  category: KeyCategory;
+  aliases?: string[];
 }
 
 export interface InjectedEventLog {

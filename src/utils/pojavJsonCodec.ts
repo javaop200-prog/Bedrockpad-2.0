@@ -103,17 +103,36 @@ const GLFW_TO_ANDROID: Record<number, { keyCode: number; keyCodeName: string; de
   257: { keyCode: 66, keyCodeName: 'KEYCODE_ENTER', defaultLabel: 'ENTER' },
   258: { keyCode: 61, keyCodeName: 'KEYCODE_TAB', defaultLabel: 'TAB' },
   259: { keyCode: 67, keyCodeName: 'KEYCODE_DEL', defaultLabel: 'BKSP' },
+  260: { keyCode: 124, keyCodeName: 'KEYCODE_INSERT', defaultLabel: 'INS' },
+  261: { keyCode: 112, keyCodeName: 'KEYCODE_FORWARD_DEL', defaultLabel: 'DEL' },
   262: { keyCode: 22, keyCodeName: 'KEYCODE_DPAD_RIGHT', defaultLabel: 'RIGHT' },
   263: { keyCode: 21, keyCodeName: 'KEYCODE_DPAD_LEFT', defaultLabel: 'LEFT' },
   264: { keyCode: 20, keyCodeName: 'KEYCODE_DPAD_DOWN', defaultLabel: 'DOWN' },
   265: { keyCode: 19, keyCodeName: 'KEYCODE_DPAD_UP', defaultLabel: 'UP' },
+  266: { keyCode: 92, keyCodeName: 'KEYCODE_PAGE_UP', defaultLabel: 'PGUP' },
+  267: { keyCode: 93, keyCodeName: 'KEYCODE_PAGE_DOWN', defaultLabel: 'PGDN' },
+  268: { keyCode: 122, keyCodeName: 'KEYCODE_MOVE_HOME', defaultLabel: 'HOME' },
+  269: { keyCode: 123, keyCodeName: 'KEYCODE_MOVE_END', defaultLabel: 'END' },
   280: { keyCode: 115, keyCodeName: 'KEYCODE_CAPS_LOCK', defaultLabel: 'CAPS' },
+  281: { keyCode: 116, keyCodeName: 'KEYCODE_SCROLL_LOCK', defaultLabel: 'SCRLK' },
+  282: { keyCode: 143, keyCodeName: 'KEYCODE_NUM_LOCK', defaultLabel: 'NUMLK' },
+  283: { keyCode: 120, keyCodeName: 'KEYCODE_SYSRQ', defaultLabel: 'PRTSC' },
+  284: { keyCode: 121, keyCodeName: 'KEYCODE_BREAK', defaultLabel: 'PAUSE' },
+  330: { keyCode: 158, keyCodeName: 'KEYCODE_NUMPAD_DOT', defaultLabel: 'NUM .' },
+  331: { keyCode: 154, keyCodeName: 'KEYCODE_NUMPAD_DIVIDE', defaultLabel: 'NUM /' },
+  332: { keyCode: 155, keyCodeName: 'KEYCODE_NUMPAD_MULTIPLY', defaultLabel: 'NUM *' },
+  333: { keyCode: 156, keyCodeName: 'KEYCODE_NUMPAD_SUBTRACT', defaultLabel: 'NUM -' },
+  334: { keyCode: 157, keyCodeName: 'KEYCODE_NUMPAD_ADD', defaultLabel: 'NUM +' },
+  335: { keyCode: 160, keyCodeName: 'KEYCODE_NUMPAD_ENTER', defaultLabel: 'NUMENT' },
+  336: { keyCode: 161, keyCodeName: 'KEYCODE_NUMPAD_EQUALS', defaultLabel: 'NUM =' },
   340: { keyCode: 59, keyCodeName: 'KEYCODE_SHIFT_LEFT', defaultLabel: 'SHIFT' },
   341: { keyCode: 113, keyCodeName: 'KEYCODE_CTRL_LEFT', defaultLabel: 'CTRL' },
   342: { keyCode: 57, keyCodeName: 'KEYCODE_ALT_LEFT', defaultLabel: 'ALT' },
+  343: { keyCode: 117, keyCodeName: 'KEYCODE_META_LEFT', defaultLabel: 'WIN' },
   344: { keyCode: 60, keyCodeName: 'KEYCODE_SHIFT_RIGHT', defaultLabel: 'RSHIFT' },
   345: { keyCode: 114, keyCodeName: 'KEYCODE_CTRL_RIGHT', defaultLabel: 'RCTRL' },
   346: { keyCode: 58, keyCodeName: 'KEYCODE_ALT_RIGHT', defaultLabel: 'RALT' },
+  347: { keyCode: 118, keyCodeName: 'KEYCODE_META_RIGHT', defaultLabel: 'RWIN' },
 };
 
 // Digits '0'..'9' (GLFW 48..57 <-> Android KEYCODE_0..KEYCODE_9 = 7..16)
@@ -122,6 +141,15 @@ for (let d = 0; d <= 9; d += 1) {
     keyCode: 7 + d,
     keyCodeName: `KEYCODE_${d}`,
     defaultLabel: String(d),
+  };
+}
+
+// Numpad '0'..'9' (GLFW 320..329 <-> Android KEYCODE_NUMPAD_0..9 = 144..153)
+for (let d = 0; d <= 9; d += 1) {
+  GLFW_TO_ANDROID[320 + d] = {
+    keyCode: 144 + d,
+    keyCodeName: `KEYCODE_NUMPAD_${d}`,
+    defaultLabel: `NUM${d}`,
   };
 }
 

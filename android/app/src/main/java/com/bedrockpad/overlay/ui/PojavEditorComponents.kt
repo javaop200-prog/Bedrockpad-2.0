@@ -71,7 +71,11 @@ import com.bedrockpad.overlay.model.ActionType
 import com.bedrockpad.overlay.model.ArgbColorUtil
 import com.bedrockpad.overlay.model.ControlButtonData
 import com.bedrockpad.overlay.model.ControlProfile
+import com.bedrockpad.overlay.model.KeyCategory
 import com.bedrockpad.overlay.model.KeyCodeCatalog
+import com.bedrockpad.overlay.model.KeyPickerScope
+import com.bedrockpad.overlay.model.MacroStep
+import com.bedrockpad.overlay.model.MacroStepAction
 import com.bedrockpad.overlay.model.PojavJsonCodec
 import com.bedrockpad.overlay.model.TriggerMode
 import kotlin.math.max
@@ -722,6 +726,7 @@ fun ControlPropertiesOverlayDialog(
     button: ControlButtonData,
     screenW: Float,
     screenH: Float,
+    isDrawerChild: Boolean = false,
     onApply: (ControlButtonData) -> Unit,
     onClone: (ControlButtonData) -> Unit,
     onDelete: (String) -> Unit,
@@ -764,9 +769,12 @@ fun ControlPropertiesOverlayDialog(
     var tapXPctText by remember(button.id) { mutableStateOf((button.tapXFraction * 100f).roundToInt().toString()) }
     var tapYPctText by remember(button.id) { mutableStateOf((button.tapYFraction * 100f).roundToInt().toString()) }
 
+    var macroSteps by remember(button.id) { mutableStateOf(button.macroSteps) }
+
     var showKeyPicker by remember { mutableStateOf(false) }
     var isRecordingKey by remember { mutableStateOf(false) }
     var editingDrawerChildIndex by remember { mutableStateOf<Int?>(null) }
+    var editingMacroStepId by remember { mutableStateOf<String?>(null) }
 
     val draftSnapshot = ControlButtonData(
         id = button.id,
@@ -791,7 +799,7 @@ fun ControlPropertiesOverlayDialog(
         swipeable = isSwipeable,
         swipeGroup = button.swipeGroup,
         passThrough = button.passThrough,
-        macroSteps = button.macroSteps,
+        macroSteps = macroSteps,
         macroLoopWhileHeld = button.macroLoopWhileHeld,
         drawerOrientation = drawerOrientation,
         drawerButtons = drawerChildren,
@@ -815,6 +823,9 @@ fun ControlPropertiesOverlayDialog(
                             actionType = ActionType.KEY
                             keyCode = nativeCode
                             mouseButton = 0
+                            if (KeyCodeCatalog.shouldAutoFillLabel(nameText)) {
+                                nameText = KeyCodeCatalog.labelForKeyCode(nativeCode)
+                            }
                             isRecordingKey = false
                             return@onPreviewKeyEvent true
                         }
@@ -1193,6 +1204,92 @@ fun ControlPropertiesOverlayDialog(
                             Text("Add Drawer Button", fontSize = 11.sp)
                         }
                     }
+
+                    // Macro Steps Editor
+                    if (actionType == ActionType.MACRO) {
+                        HorizontalDivider(color = Color(0x22FFFFFF))
+                        Text(
+                            text = "Macro Steps (${macroSteps.size})",
+                            color = Color(0xFFC084FC),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        macroSteps.forEachIndexed { idx, step ->
+                            Surface(
+                                color = Color(0xFF1A202C),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}. ${step.action.name}",
+                                        color = Color(0xFFC084FC),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clickable {
+                                            val nextAct = when (step.action) {
+                                                MacroStepAction.TAP -> MacroStepAction.DOWN
+                                                MacroStepAction.DOWN -> MacroStepAction.UP
+                                                MacroStepAction.UP -> MacroStepAction.DELAY
+                                                MacroStepAction.DELAY -> MacroStepAction.TAP
+                                            }
+                                            macroSteps = macroSteps.map {
+                                                if (it.id == step.id) it.copy(action = nextAct) else it
+                                            }
+                                        }
+                                    )
+                                    if (step.action != MacroStepAction.DELAY) {
+                                        OutlinedButton(
+                                            onClick = { editingMacroStepId = step.id },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.weight(1f).height(30.dp)
+                                        ) {
+                                            val desc = if (step.targetType == ActionType.MOUSE_BUTTON) {
+                                                when (step.mouseButton) {
+                                                    android.view.MotionEvent.BUTTON_SECONDARY -> "SEC / RMB"
+                                                    android.view.MotionEvent.BUTTON_TERTIARY -> "MMB"
+                                                    else -> "PRI / LMB"
+                                                }
+                                            } else {
+                                                KeyCodeCatalog.labelForKeyCode(step.keyCode)
+                                            }
+                                            Text(desc, color = Color.White, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    } else {
+                                        Text("${step.delayMs}ms wait", color = Color(0xFF94A3B8), fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            macroSteps = macroSteps.filterNot { it.id == step.id }
+                                        },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Remove step", tint = Color(0xFFF87171), modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                macroSteps = macroSteps + MacroStep(
+                                    action = MacroStepAction.TAP,
+                                    targetType = ActionType.KEY,
+                                    keyCode = android.view.KeyEvent.KEYCODE_SPACE,
+                                    label = "SPACE",
+                                    delayMs = 45L
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add Macro Step", fontSize = 11.sp)
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(10.dp))
@@ -1247,16 +1344,40 @@ fun ControlPropertiesOverlayDialog(
 
     if (showKeyPicker) {
         KeyMappingPickerDialog(
+            scope = if (isDrawerChild) KeyPickerScope.DRAWER_CHILD else KeyPickerScope.ALL,
             onSelect = { opt ->
                 actionType = opt.actionType
                 keyCode = opt.keyCode
                 mouseButton = opt.mouseButton
-                if (nameText.startsWith("Button") || nameText.startsWith("Key")) {
-                    nameText = opt.label.substringBefore(" (")
+                if (KeyCodeCatalog.shouldAutoFillLabel(nameText)) {
+                    nameText = opt.shortLabel
                 }
                 showKeyPicker = false
             },
             onDismiss = { showKeyPicker = false }
+        )
+    }
+
+    val macroStepTargetId = editingMacroStepId
+    if (macroStepTargetId != null) {
+        KeyMappingPickerDialog(
+            scope = KeyPickerScope.KEY_OR_MOUSE,
+            onSelect = { opt ->
+                macroSteps = macroSteps.map { step ->
+                    if (step.id == macroStepTargetId) {
+                        step.copy(
+                            targetType = opt.actionType,
+                            keyCode = opt.keyCode,
+                            mouseButton = opt.mouseButton,
+                            label = opt.shortLabel
+                        )
+                    } else {
+                        step
+                    }
+                }
+                editingMacroStepId = null
+            },
+            onDismiss = { editingMacroStepId = null }
         )
     }
 
@@ -1266,6 +1387,7 @@ fun ControlPropertiesOverlayDialog(
             button = drawerChildren[childIdx],
             screenW = screenW,
             screenH = screenH,
+            isDrawerChild = true,
             onApply = { updatedChild ->
                 drawerChildren = drawerChildren.mapIndexed { i, c -> if (i == childIdx) updatedChild else c }
                 editingDrawerChildIndex = null
@@ -1288,14 +1410,14 @@ fun ControlPropertiesOverlayDialog(
 
 @Composable
 private fun KeyMappingPickerDialog(
+    scope: KeyPickerScope = KeyPickerScope.ALL,
     onSelect: (KeyCodeCatalog.KeyOption) -> Unit,
     onDismiss: () -> Unit
 ) {
     var search by remember { mutableStateOf("") }
-    val filtered = remember(search) {
-        val q = search.trim().lowercase()
-        if (q.isEmpty()) KeyCodeCatalog.all
-        else KeyCodeCatalog.all.filter { it.label.lowercase().contains(q) }
+    var selectedCategory by remember { mutableStateOf<KeyCategory?>(null) }
+    val filtered = remember(search, selectedCategory, scope) {
+        KeyCodeCatalog.filter(search, selectedCategory, scope)
     }
 
     OverlayModalBackdrop(onDismiss = onDismiss) {
@@ -1304,9 +1426,9 @@ private fun KeyMappingPickerDialog(
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, Color(0x44FFFFFF)),
             modifier = Modifier
-                .widthIn(min = 280.dp, max = 380.dp)
-                .fillMaxWidth(0.84f)
-                .heightIn(max = 330.dp)
+                .widthIn(min = 300.dp, max = 460.dp)
+                .fillMaxWidth(0.90f)
+                .heightIn(max = 360.dp)
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
@@ -1319,31 +1441,98 @@ private fun KeyMappingPickerDialog(
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = { Text("Search key (e.g. SPACE, PRI, F5)...", fontSize = 11.sp) },
+                    placeholder = { Text("Search (e.g. Numpad 7, RCTRL, F12, Insert, [)...", fontSize = 11.sp) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    val allSelected = selectedCategory == null
+                    Surface(
+                        color = if (allSelected) Color(0xFF22C55E) else Color(0xFF1E293B),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.clickable { selectedCategory = null }
+                    ) {
+                        Text(
+                            text = "All",
+                            color = if (allSelected) Color(0xFF052E16) else Color(0xFFCBD5E1),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                    KeyCategory.entries.forEach { cat ->
+                        val active = selectedCategory == cat
+                        Surface(
+                            color = if (active) Color(0xFF22C55E) else Color(0xFF1E293B),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.clickable { selectedCategory = cat }
+                        ) {
+                            Text(
+                                text = cat.label,
+                                color = if (active) Color(0xFF052E16) else Color(0xFFCBD5E1),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
                 Column(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
                 ) {
-                    filtered.forEach { opt ->
-                        Row(
+                    if (filtered.isEmpty()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onSelect(opt) }
-                                .padding(horizontal = 8.dp, vertical = 7.dp)
+                                .padding(vertical = 20.dp)
                         ) {
                             Text(
-                                text = opt.label,
-                                color = Color.White,
+                                text = "No matching keys found",
+                                color = Color(0xFF94A3B8),
                                 fontSize = 12.sp
                             )
+                            TextButton(onClick = {
+                                search = ""
+                                selectedCategory = null
+                            }) {
+                                Text("Reset filters", color = Color(0xFF38BDF8), fontSize = 11.sp)
+                            }
                         }
-                        HorizontalDivider(color = Color(0x16FFFFFF))
+                    } else {
+                        filtered.forEach { opt ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(opt) }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = opt.keyCodeName,
+                                    color = Color(0xFF94A3B8),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            HorizontalDivider(color = Color(0x16FFFFFF))
+                        }
                     }
                 }
                 Row(

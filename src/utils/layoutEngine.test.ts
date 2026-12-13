@@ -15,13 +15,21 @@ import {
   snapToGrid,
 } from './layoutEngine';
 import {
+  androidToGlfwKey,
   evaluateDynamicExpression,
+  glfwToAndroidKey,
   hexArgbToCssRgba,
   packArgbInt,
   POJAV_SPECIAL,
   unpackArgbInt,
 } from './pojavJsonCodec';
 import { DEFAULT_SETTINGS, MACRO_TEMPLATES, PRESET_PROFILES } from '../data/presets';
+import {
+  filterKeyCatalog,
+  KEY_CODE_CATALOG,
+  mapKeyboardEventToKeyOption,
+  shouldAutoFillControlLabel,
+} from '../data/keyCatalog';
 
 test('snapToGrid rounds coordinates when enabled and leaves raw when disabled', () => {
   assert.equal(snapToGrid(25, 16, true), 32);
@@ -405,3 +413,121 @@ test('resolveSwipeTransition keeps button latched when globalSwipeableEnabled is
   assert.equal(locked.pressedButton, null);
   assert.equal(locked.nextActiveButtonId, 'hotbar_1');
 });
+
+test('KEY_CODE_CATALOG includes full PC keyboard keys and mouse actions with clean scoping', () => {
+  const names = new Set(KEY_CODE_CATALOG.map((k) => k.keyCodeName));
+
+  // Letters A-Z
+  for (let i = 0; i < 26; i += 1) {
+    assert.ok(names.has(`KEYCODE_${String.fromCharCode(65 + i)}`));
+  }
+  // Numbers 0-9
+  for (let d = 0; d <= 9; d += 1) {
+    assert.ok(names.has(`KEYCODE_${d}`));
+    assert.ok(names.has(`KEYCODE_NUMPAD_${d}`));
+  }
+  // Functions F1-F12
+  for (let f = 1; f <= 12; f += 1) {
+    assert.ok(names.has(`KEYCODE_F${f}`));
+  }
+
+  const requiredKeys = [
+    'KEYCODE_SHIFT_LEFT',
+    'KEYCODE_SHIFT_RIGHT',
+    'KEYCODE_CTRL_LEFT',
+    'KEYCODE_CTRL_RIGHT',
+    'KEYCODE_ALT_LEFT',
+    'KEYCODE_ALT_RIGHT',
+    'KEYCODE_TAB',
+    'KEYCODE_CAPS_LOCK',
+    'KEYCODE_META_LEFT',
+    'KEYCODE_META_RIGHT',
+    'KEYCODE_SPACE',
+    'KEYCODE_ENTER',
+    'KEYCODE_ESCAPE',
+    'KEYCODE_DEL',
+    'KEYCODE_FORWARD_DEL',
+    'KEYCODE_INSERT',
+    'KEYCODE_MOVE_HOME',
+    'KEYCODE_MOVE_END',
+    'KEYCODE_PAGE_UP',
+    'KEYCODE_PAGE_DOWN',
+    'KEYCODE_DPAD_UP',
+    'KEYCODE_DPAD_DOWN',
+    'KEYCODE_DPAD_LEFT',
+    'KEYCODE_DPAD_RIGHT',
+    'KEYCODE_SYSRQ',
+    'KEYCODE_SCROLL_LOCK',
+    'KEYCODE_BREAK',
+    'KEYCODE_MINUS',
+    'KEYCODE_EQUALS',
+    'KEYCODE_LEFT_BRACKET',
+    'KEYCODE_RIGHT_BRACKET',
+    'KEYCODE_BACKSLASH',
+    'KEYCODE_SEMICOLON',
+    'KEYCODE_APOSTROPHE',
+    'KEYCODE_GRAVE',
+    'KEYCODE_COMMA',
+    'KEYCODE_PERIOD',
+    'KEYCODE_SLASH',
+    'KEYCODE_NUM_LOCK',
+    'KEYCODE_NUMPAD_DIVIDE',
+    'KEYCODE_NUMPAD_MULTIPLY',
+    'KEYCODE_NUMPAD_SUBTRACT',
+    'KEYCODE_NUMPAD_ADD',
+    'KEYCODE_NUMPAD_DOT',
+    'KEYCODE_NUMPAD_ENTER',
+    'BUTTON_PRIMARY',
+    'BUTTON_SECONDARY',
+    'BUTTON_TERTIARY',
+  ];
+  for (const k of requiredKeys) {
+    assert.ok(names.has(k), `Missing ${k} in KEY_CODE_CATALOG`);
+  }
+
+  assert.ok(filterKeyCatalog('numpad 7', 'numpad', 'all').some((k) => k.keyCodeName === 'KEYCODE_NUMPAD_7'));
+  assert.ok(filterKeyCatalog('[', 'symbols', 'all').some((k) => k.keyCodeName === 'KEYCODE_LEFT_BRACKET'));
+  assert.equal(filterKeyCatalog('', 'all', 'key_or_mouse').some((k) => k.actionType === 'drawer'), false);
+  assert.equal(filterKeyCatalog('', 'all', 'drawer_child').some((k) => k.actionType === 'joystick'), false);
+});
+
+test('GLFW keycode round-trips extended navigation, numpad, modifiers, and symbols', () => {
+  const sampleKeyCodes = [
+    124, // KEYCODE_INSERT
+    112, // KEYCODE_FORWARD_DEL
+    122, // KEYCODE_MOVE_HOME
+    123, // KEYCODE_MOVE_END
+    92, // KEYCODE_PAGE_UP
+    93, // KEYCODE_PAGE_DOWN
+    143, // KEYCODE_NUM_LOCK
+    151, // KEYCODE_NUMPAD_7
+    157, // KEYCODE_NUMPAD_ADD
+    160, // KEYCODE_NUMPAD_ENTER
+    114, // KEYCODE_CTRL_RIGHT
+    58, // KEYCODE_ALT_RIGHT
+    71, // KEYCODE_LEFT_BRACKET
+  ];
+  for (const androidCode of sampleKeyCodes) {
+    const glfw = androidToGlfwKey('key', androidCode, 0);
+    assert.notEqual(glfw, 32, `KeyCode ${androidCode} should not fall back to SPACE`);
+    const back = glfwToAndroidKey(glfw);
+    assert.equal(back.keyCode, androidCode);
+  }
+});
+
+test('mapKeyboardEventToKeyOption distinguishes right modifiers, numpad, and symbols, and auto-fill respects custom labels', () => {
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'ShiftRight', key: 'Shift' })?.keyCodeName, 'KEYCODE_SHIFT_RIGHT');
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'ControlRight', key: 'Control' })?.keyCodeName, 'KEYCODE_CTRL_RIGHT');
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'Numpad7', key: '7' })?.keyCodeName, 'KEYCODE_NUMPAD_7');
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'NumpadAdd', key: '+' })?.keyCodeName, 'KEYCODE_NUMPAD_ADD');
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'Delete', key: 'Delete' })?.keyCodeName, 'KEYCODE_FORWARD_DEL');
+  assert.equal(mapKeyboardEventToKeyOption({ code: 'BracketLeft', key: '[' })?.keyCodeName, 'KEYCODE_LEFT_BRACKET');
+
+  assert.equal(shouldAutoFillControlLabel(''), true);
+  assert.equal(shouldAutoFillControlLabel('Button 1'), true);
+  assert.equal(shouldAutoFillControlLabel('K3'), true);
+  assert.equal(shouldAutoFillControlLabel('Sub 2'), true);
+  assert.equal(shouldAutoFillControlLabel('Jump'), false);
+  assert.equal(shouldAutoFillControlLabel('Slot 1'), false);
+});
+

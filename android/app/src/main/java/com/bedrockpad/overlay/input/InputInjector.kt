@@ -430,6 +430,48 @@ class AccessibilityInputBackend(private val context: Context) : InputBackend {
 class InputInjector(private val context: Context) {
     private val shizukuBackend = ShizukuInputBackend(context)
     private val accessibilityBackend = AccessibilityInputBackend(context)
+    private val heldModifierKeys = ConcurrentHashMap.newKeySet<Int>()
+
+    private fun isModifierKeyCode(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_SHIFT_LEFT,
+        KeyEvent.KEYCODE_SHIFT_RIGHT,
+        KeyEvent.KEYCODE_CTRL_LEFT,
+        KeyEvent.KEYCODE_CTRL_RIGHT,
+        KeyEvent.KEYCODE_ALT_LEFT,
+        KeyEvent.KEYCODE_ALT_RIGHT,
+        KeyEvent.KEYCODE_META_LEFT,
+        KeyEvent.KEYCODE_META_RIGHT -> true
+        else -> false
+    }
+
+    private fun computeHeldMetaState(): Int {
+        var meta = 0
+        if (KeyEvent.KEYCODE_SHIFT_LEFT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        }
+        if (KeyEvent.KEYCODE_SHIFT_RIGHT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+        }
+        if (KeyEvent.KEYCODE_CTRL_LEFT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        }
+        if (KeyEvent.KEYCODE_CTRL_RIGHT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_RIGHT_ON
+        }
+        if (KeyEvent.KEYCODE_ALT_LEFT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        }
+        if (KeyEvent.KEYCODE_ALT_RIGHT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+        }
+        if (KeyEvent.KEYCODE_META_LEFT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_META_ON or KeyEvent.META_META_LEFT_ON
+        }
+        if (KeyEvent.KEYCODE_META_RIGHT in heldModifierKeys) {
+            meta = meta or KeyEvent.META_META_ON or KeyEvent.META_META_RIGHT_ON
+        }
+        return meta
+    }
 
     fun resolveBackend(preferShizuku: Boolean): ActiveBackend {
         val shizukuReady = runCatching {
@@ -462,7 +504,11 @@ class InputInjector(private val context: Context) {
         fallbackTapX: Float = -1f,
         fallbackTapY: Float = -1f
     ) {
-        activeBackend(preferShizuku)?.sendKey(keyCode, isDown, metaState, fallbackTapX, fallbackTapY)
+        if (isModifierKeyCode(keyCode)) {
+            if (isDown) heldModifierKeys.add(keyCode) else heldModifierKeys.remove(keyCode)
+        }
+        val effectiveMeta = metaState or computeHeldMetaState()
+        activeBackend(preferShizuku)?.sendKey(keyCode, isDown, effectiveMeta, fallbackTapX, fallbackTapY)
     }
 
     fun dispatchMouseButton(
@@ -496,6 +542,7 @@ class InputInjector(private val context: Context) {
     }
 
     fun release() {
+        heldModifierKeys.clear()
         shizukuBackend.release()
     }
 

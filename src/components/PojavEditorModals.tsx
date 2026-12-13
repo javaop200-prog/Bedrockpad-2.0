@@ -16,17 +16,24 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { KEY_CODE_CATALOG, MACRO_TEMPLATES } from '../data/presets';
+import { MACRO_TEMPLATES } from '../data/presets';
+import {
+  findCatalogOption,
+  mapKeyboardEventToKeyOption,
+  shouldAutoFillControlLabel,
+} from '../data/keyCatalog';
 import {
   ControlButtonData,
   ControlProfile,
   DrawerOrientation,
+  KeyOption,
 } from '../types/controls';
 import {
   evaluateDynamicExpression,
   hexArgbToCssRgba,
   normalizeToArgbHex,
 } from '../utils/pojavJsonCodec';
+import { KeyMappingPickerModal } from './KeyMappingPickerModal';
 
 interface PojavTopToolbarProps {
   profiles: ControlProfile[];
@@ -475,16 +482,6 @@ interface ControlPropertiesModalProps {
   onClose: () => void;
 }
 
-const JS_KEY_TO_ANDROID: Record<string, { keyCode: number; keyCodeName: string; label: string }> = {
-  ' ': { keyCode: 62, keyCodeName: 'KEYCODE_SPACE', label: 'SPACE' },
-  Escape: { keyCode: 111, keyCodeName: 'KEYCODE_ESCAPE', label: 'ESC' },
-  Tab: { keyCode: 61, keyCodeName: 'KEYCODE_TAB', label: 'Tab' },
-  Enter: { keyCode: 66, keyCodeName: 'KEYCODE_ENTER', label: 'ENTER' },
-  Shift: { keyCode: 59, keyCodeName: 'KEYCODE_SHIFT_LEFT', label: 'Shift' },
-  Control: { keyCode: 113, keyCodeName: 'KEYCODE_CTRL_LEFT', label: 'CTRL' },
-  '/': { keyCode: 76, keyCodeName: 'KEYCODE_SLASH', label: '/' },
-};
-
 export const ControlPropertiesModal: React.FC<ControlPropertiesModalProps> = ({
   button,
   canvasW,
@@ -507,46 +504,36 @@ export const ControlPropertiesModal: React.FC<ControlPropertiesModalProps> = ({
   const [heightStr, setHeightStr] = useState(String(Math.round(button.heightDp)));
   const [opacityPctStr, setOpacityPctStr] = useState(String(Math.round(button.bgOpacity * 100)));
   const [recordingKey, setRecordingKey] = useState(false);
+  const [pickerTarget, setPickerTarget] = useState<'main' | { drawerIdx: number } | null>(null);
+
+  const applySelectedOption = (opt: KeyOption) => {
+    setDraft((prev) => {
+      const nextLabel = shouldAutoFillControlLabel(prev.label) ? opt.shortLabel : prev.label;
+      const nextName = shouldAutoFillControlLabel(prev.name) ? opt.shortLabel : prev.name;
+      return {
+        ...prev,
+        label: nextLabel,
+        name: nextName,
+        actionType: opt.actionType,
+        keyCode: opt.keyCode,
+        keyCodeName: opt.keyCodeName,
+        mouseButton: opt.mouseButton,
+        macroSteps:
+          opt.actionType === 'macro' && !prev.macroSteps?.length
+            ? MACRO_TEMPLATES[0].steps.map((s) => ({ ...s }))
+            : prev.macroSteps,
+      };
+    });
+  };
 
   useEffect(() => {
     if (!recordingKey) return;
     const handleKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      let mapped: { keyCode: number; keyCodeName: string; label: string } | null =
-        JS_KEY_TO_ANDROID[e.key] ?? null;
-
-      if (!mapped && /^[a-zA-Z]$/.test(e.key)) {
-        const up = e.key.toUpperCase();
-        mapped = {
-          keyCode: 29 + (up.charCodeAt(0) - 65),
-          keyCodeName: `KEYCODE_${up}`,
-          label: up,
-        };
-      } else if (!mapped && /^[0-9]$/.test(e.key)) {
-        const d = Number(e.key);
-        mapped = {
-          keyCode: 7 + d,
-          keyCodeName: `KEYCODE_${d}`,
-          label: String(d),
-        };
-      } else if (!mapped && /^F([1-9]|1[0-2])$/.test(e.key)) {
-        const f = Number(e.key.slice(1));
-        mapped = {
-          keyCode: 130 + f,
-          keyCodeName: `KEYCODE_F${f}`,
-          label: `F${f}`,
-        };
-      }
-
+      const mapped = mapKeyboardEventToKeyOption({ code: e.code, key: e.key });
       if (mapped) {
-        setDraft((prev) => ({
-          ...prev,
-          actionType: 'key',
-          keyCode: mapped!.keyCode,
-          keyCodeName: mapped!.keyCodeName,
-          mouseButton: 0,
-        }));
+        applySelectedOption(mapped);
       }
       setRecordingKey(false);
     };
@@ -669,32 +656,22 @@ export const ControlPropertiesModal: React.FC<ControlPropertiesModalProps> = ({
                 Key mapping
               </label>
               <div className="flex items-center gap-1.5">
-                <select
+                <button
                   id="prop-key"
-                  value={draft.keyCodeName}
-                  onChange={(e) => {
-                    const opt = KEY_CODE_CATALOG.find((k) => k.keyCodeName === e.target.value);
-                    if (!opt) return;
-                    setDraft((prev) => ({
-                      ...prev,
-                      actionType: opt.actionType,
-                      keyCode: opt.keyCode,
-                      keyCodeName: opt.keyCodeName,
-                      mouseButton: opt.mouseButton,
-                      macroSteps:
-                        opt.actionType === 'macro' && !prev.macroSteps?.length
-                          ? MACRO_TEMPLATES[0].steps.map((s) => ({ ...s }))
-                          : prev.macroSteps,
-                    }));
-                  }}
-                  className="min-w-0 flex-1 rounded-lg border border-white/12 bg-[#0B0E14] px-2.5 py-2 text-slate-100 focus:border-emerald-400 focus:outline-none"
+                  type="button"
+                  onClick={() => setPickerTarget('main')}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-white/12 bg-[#0B0E14] px-2.5 py-2 text-left text-slate-100 hover:border-emerald-400/70 focus:border-emerald-400 focus:outline-none cursor-pointer"
                 >
-                  {KEY_CODE_CATALOG.map((k) => (
-                    <option key={k.keyCodeName} value={k.keyCodeName}>
-                      {k.label}
-                    </option>
-                  ))}
-                </select>
+                  <span className="truncate">
+                    {findCatalogOption(
+                      draft.actionType,
+                      draft.keyCode,
+                      draft.mouseButton,
+                      draft.keyCodeName
+                    )?.label ?? draft.keyCodeName}
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                </button>
                 <button
                   type="button"
                   onClick={() => setRecordingKey((v) => !v)}
@@ -991,29 +968,22 @@ export const ControlPropertiesModal: React.FC<ControlPropertiesModalProps> = ({
                       }
                       className="w-20 rounded border border-white/10 bg-[#0B0E14] px-2 py-1 text-[11px] text-slate-100"
                     />
-                    <select
+                    <button
+                      type="button"
                       aria-label={`Drawer button ${idx + 1} key`}
-                      value={child.keyCodeName}
-                      onChange={(e) => {
-                        const opt = KEY_CODE_CATALOG.find((k) => k.keyCodeName === e.target.value);
-                        if (!opt) return;
-                        updateDrawerChild(idx, {
-                          actionType: opt.actionType,
-                          keyCode: opt.keyCode,
-                          keyCodeName: opt.keyCodeName,
-                          mouseButton: opt.mouseButton,
-                        });
-                      }}
-                      className="min-w-0 flex-1 rounded border border-white/10 bg-[#0B0E14] px-2 py-1 text-[11px] text-slate-100"
+                      onClick={() => setPickerTarget({ drawerIdx: idx })}
+                      className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded border border-white/10 bg-[#0B0E14] px-2 py-1 text-left text-[11px] text-slate-100 hover:border-emerald-400/60 cursor-pointer"
                     >
-                      {KEY_CODE_CATALOG.filter(
-                        (k) => k.actionType !== 'drawer' && k.actionType !== 'joystick'
-                      ).map((k) => (
-                        <option key={k.keyCodeName} value={k.keyCodeName}>
-                          {k.label}
-                        </option>
-                      ))}
-                    </select>
+                      <span className="truncate">
+                        {findCatalogOption(
+                          child.actionType,
+                          child.keyCode,
+                          child.mouseButton,
+                          child.keyCodeName
+                        )?.label ?? child.keyCodeName}
+                      </span>
+                      <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                    </button>
                     <button
                       type="button"
                       aria-label={`Remove drawer button ${idx + 1}`}
@@ -1050,6 +1020,45 @@ export const ControlPropertiesModal: React.FC<ControlPropertiesModalProps> = ({
           </button>
         </div>
       </form>
+
+      {pickerTarget !== null && (() => {
+        const isMain = pickerTarget === 'main';
+        const drawerChild =
+          !isMain && draft.drawerButtons ? draft.drawerButtons[pickerTarget.drawerIdx] : null;
+        return (
+          <KeyMappingPickerModal
+            title={isMain ? 'Select Key or Action' : `Drawer Item ${(pickerTarget as { drawerIdx: number }).drawerIdx + 1} Key`}
+            scope={isMain ? 'all' : 'drawer_child'}
+            currentKeyCodeName={isMain ? draft.keyCodeName : drawerChild?.keyCodeName}
+            currentActionType={isMain ? draft.actionType : drawerChild?.actionType}
+            currentKeyCode={isMain ? draft.keyCode : drawerChild?.keyCode}
+            currentMouseButton={isMain ? draft.mouseButton : drawerChild?.mouseButton}
+            onSelect={(opt) => {
+              if (isMain) {
+                applySelectedOption(opt);
+              } else {
+                const idx = (pickerTarget as { drawerIdx: number }).drawerIdx;
+                const prevChild = draft.drawerButtons?.[idx];
+                updateDrawerChild(idx, {
+                  label:
+                    prevChild && shouldAutoFillControlLabel(prevChild.label)
+                      ? opt.shortLabel
+                      : prevChild?.label ?? opt.shortLabel,
+                  name:
+                    prevChild && shouldAutoFillControlLabel(prevChild.name)
+                      ? opt.shortLabel
+                      : prevChild?.name ?? opt.shortLabel,
+                  actionType: opt.actionType,
+                  keyCode: opt.keyCode,
+                  keyCodeName: opt.keyCodeName,
+                  mouseButton: opt.mouseButton,
+                });
+              }
+            }}
+            onClose={() => setPickerTarget(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

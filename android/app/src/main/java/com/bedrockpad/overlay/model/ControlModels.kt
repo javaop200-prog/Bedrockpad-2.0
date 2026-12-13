@@ -211,74 +211,184 @@ object ControlJsonSerializer {
     }
 }
 
+enum class KeyCategory(val label: String) {
+    LETTERS("Letters"),
+    NUMBERS("Numbers"),
+    FUNCTIONS("Functions"),
+    MODIFIERS("Modifiers"),
+    NAVIGATION("Navigation"),
+    SYMBOLS("Symbols"),
+    NUMPAD("Numpad"),
+    MOUSE_SPECIAL("Mouse & Special")
+}
+
+enum class KeyPickerScope {
+    ALL,
+    DRAWER_CHILD,
+    KEY_OR_MOUSE
+}
+
 object KeyCodeCatalog {
     data class KeyOption(
         val label: String,
+        val shortLabel: String,
         val keyCode: Int,
+        val keyCodeName: String,
+        val category: KeyCategory,
         val actionType: ActionType = ActionType.KEY,
-        val mouseButton: Int = 0
+        val mouseButton: Int = 0,
+        val aliases: List<String> = emptyList()
+    )
+
+    private val letterHints = mapOf(
+        'W' to "Forward",
+        'A' to "Left",
+        'S' to "Back",
+        'D' to "Right",
+        'Q' to "Drop",
+        'E' to "Inventory",
+        'F' to "Offhand",
+        'T' to "Chat"
+    )
+
+    private val lettersOrder = listOf(
+        'W', 'A', 'S', 'D', 'Q', 'E', 'F', 'T',
+        'B', 'C', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+        'N', 'O', 'P', 'R', 'U', 'V', 'X', 'Y', 'Z'
     )
 
     val all: List<KeyOption> = buildList {
-        // Movement & common Minecraft keys
-        add(KeyOption("W (Forward)", KeyEvent.KEYCODE_W))
-        add(KeyOption("A (Left)", KeyEvent.KEYCODE_A))
-        add(KeyOption("S (Back)", KeyEvent.KEYCODE_S))
-        add(KeyOption("D (Right)", KeyEvent.KEYCODE_D))
-        add(KeyOption("SPACE (Jump)", KeyEvent.KEYCODE_SPACE))
-        add(KeyOption("SHIFT (Sneak)", KeyEvent.KEYCODE_SHIFT_LEFT))
-        add(KeyOption("RSHIFT", KeyEvent.KEYCODE_SHIFT_RIGHT))
-        add(KeyOption("CTRL (Sprint)", KeyEvent.KEYCODE_CTRL_LEFT))
-        add(KeyOption("ALT", KeyEvent.KEYCODE_ALT_LEFT))
-        add(KeyOption("Q (Drop)", KeyEvent.KEYCODE_Q))
-        add(KeyOption("E (Inventory)", KeyEvent.KEYCODE_E))
-        add(KeyOption("F (Offhand)", KeyEvent.KEYCODE_F))
-        add(KeyOption("T (Chat)", KeyEvent.KEYCODE_T))
-        add(KeyOption("/ (Command)", KeyEvent.KEYCODE_SLASH))
-        add(KeyOption("TAB (Players)", KeyEvent.KEYCODE_TAB))
-        add(KeyOption("ESC (Pause/Back)", KeyEvent.KEYCODE_ESCAPE))
-        add(KeyOption("ENTER", KeyEvent.KEYCODE_ENTER))
-        add(KeyOption("BACKSPACE", KeyEvent.KEYCODE_DEL))
+        // Modifiers & Lock Keys
+        add(KeyOption("Left Shift (Sneak)", "SHIFT", KeyEvent.KEYCODE_SHIFT_LEFT, "KEYCODE_SHIFT_LEFT", KeyCategory.MODIFIERS, aliases = listOf("shift", "lshift", "sneak")))
+        add(KeyOption("Right Shift", "RSHIFT", KeyEvent.KEYCODE_SHIFT_RIGHT, "KEYCODE_SHIFT_RIGHT", KeyCategory.MODIFIERS, aliases = listOf("rshift", "right shift")))
+        add(KeyOption("Left Ctrl (Sprint)", "CTRL", KeyEvent.KEYCODE_CTRL_LEFT, "KEYCODE_CTRL_LEFT", KeyCategory.MODIFIERS, aliases = listOf("ctrl", "control", "lctrl", "sprint")))
+        add(KeyOption("Right Ctrl", "RCTRL", KeyEvent.KEYCODE_CTRL_RIGHT, "KEYCODE_CTRL_RIGHT", KeyCategory.MODIFIERS, aliases = listOf("rctrl", "right ctrl", "control")))
+        add(KeyOption("Left Alt", "ALT", KeyEvent.KEYCODE_ALT_LEFT, "KEYCODE_ALT_LEFT", KeyCategory.MODIFIERS, aliases = listOf("alt", "lalt", "option")))
+        add(KeyOption("Right Alt (AltGr)", "RALT", KeyEvent.KEYCODE_ALT_RIGHT, "KEYCODE_ALT_RIGHT", KeyCategory.MODIFIERS, aliases = listOf("ralt", "altgr", "right alt")))
+        add(KeyOption("Tab (Players)", "TAB", KeyEvent.KEYCODE_TAB, "KEYCODE_TAB", KeyCategory.MODIFIERS, aliases = listOf("tab", "players")))
+        add(KeyOption("Caps Lock", "CAPS", KeyEvent.KEYCODE_CAPS_LOCK, "KEYCODE_CAPS_LOCK", KeyCategory.MODIFIERS, aliases = listOf("caps", "caps lock", "capslock")))
+        add(KeyOption("Left Meta (Win / Super)", "WIN", KeyEvent.KEYCODE_META_LEFT, "KEYCODE_META_LEFT", KeyCategory.MODIFIERS, aliases = listOf("meta", "win", "super", "cmd")))
+        add(KeyOption("Right Meta (Win / Super)", "RWIN", KeyEvent.KEYCODE_META_RIGHT, "KEYCODE_META_RIGHT", KeyCategory.MODIFIERS, aliases = listOf("rmeta", "rwin", "right meta")))
 
-        // Mouse & Special Pojav actions
-        add(KeyOption("PRI / LMB (Primary Mouse)", 0, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_PRIMARY))
-        add(KeyOption("SEC / RMB (Secondary Mouse)", 0, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_SECONDARY))
-        add(KeyOption("MMB (Middle Mouse)", 0, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_TERTIARY))
-        add(KeyOption("MOUSE (Toggle Virtual Cursor)", 0, ActionType.SPECIAL_CURSOR))
-        add(KeyOption("TOUCH POINT (Screen Tap/Hold)", 0, ActionType.TOUCH_POINT))
-        add(KeyOption("JOYSTICK (Analog WASD)", 0, ActionType.JOYSTICK))
-        add(KeyOption("DRAWER (Collapsible Stack)", 0, ActionType.DRAWER))
-        add(KeyOption("MACRO (Multi-Step)", 0, ActionType.MACRO))
+        // Navigation & Editing
+        add(KeyOption("Space (Jump)", "SPACE", KeyEvent.KEYCODE_SPACE, "KEYCODE_SPACE", KeyCategory.NAVIGATION, aliases = listOf("space", "jump", "spacebar")))
+        add(KeyOption("Enter (Return)", "ENTER", KeyEvent.KEYCODE_ENTER, "KEYCODE_ENTER", KeyCategory.NAVIGATION, aliases = listOf("enter", "return")))
+        add(KeyOption("Esc (Pause / Back)", "ESC", KeyEvent.KEYCODE_ESCAPE, "KEYCODE_ESCAPE", KeyCategory.NAVIGATION, aliases = listOf("esc", "escape", "pause", "back")))
+        add(KeyOption("Backspace", "BKSP", KeyEvent.KEYCODE_DEL, "KEYCODE_DEL", KeyCategory.NAVIGATION, aliases = listOf("backspace", "bksp", "del")))
+        add(KeyOption("Delete (Forward Del)", "DEL", KeyEvent.KEYCODE_FORWARD_DEL, "KEYCODE_FORWARD_DEL", KeyCategory.NAVIGATION, aliases = listOf("delete", "del", "forward del")))
+        add(KeyOption("Insert", "INS", KeyEvent.KEYCODE_INSERT, "KEYCODE_INSERT", KeyCategory.NAVIGATION, aliases = listOf("insert", "ins")))
+        add(KeyOption("Home", "HOME", KeyEvent.KEYCODE_MOVE_HOME, "KEYCODE_MOVE_HOME", KeyCategory.NAVIGATION, aliases = listOf("home", "move_home")))
+        add(KeyOption("End", "END", KeyEvent.KEYCODE_MOVE_END, "KEYCODE_MOVE_END", KeyCategory.NAVIGATION, aliases = listOf("end", "move_end")))
+        add(KeyOption("Page Up", "PGUP", KeyEvent.KEYCODE_PAGE_UP, "KEYCODE_PAGE_UP", KeyCategory.NAVIGATION, aliases = listOf("page up", "pgup")))
+        add(KeyOption("Page Down", "PGDN", KeyEvent.KEYCODE_PAGE_DOWN, "KEYCODE_PAGE_DOWN", KeyCategory.NAVIGATION, aliases = listOf("page down", "pgdn")))
+        add(KeyOption("Up Arrow", "UP", KeyEvent.KEYCODE_DPAD_UP, "KEYCODE_DPAD_UP", KeyCategory.NAVIGATION, aliases = listOf("up", "arrow up")))
+        add(KeyOption("Down Arrow", "DOWN", KeyEvent.KEYCODE_DPAD_DOWN, "KEYCODE_DPAD_DOWN", KeyCategory.NAVIGATION, aliases = listOf("down", "arrow down")))
+        add(KeyOption("Left Arrow", "LEFT", KeyEvent.KEYCODE_DPAD_LEFT, "KEYCODE_DPAD_LEFT", KeyCategory.NAVIGATION, aliases = listOf("left", "arrow left")))
+        add(KeyOption("Right Arrow", "RIGHT", KeyEvent.KEYCODE_DPAD_RIGHT, "KEYCODE_DPAD_RIGHT", KeyCategory.NAVIGATION, aliases = listOf("right", "arrow right")))
+        add(KeyOption("Print Screen (SysRq)", "PRTSC", KeyEvent.KEYCODE_SYSRQ, "KEYCODE_SYSRQ", KeyCategory.NAVIGATION, aliases = listOf("print screen", "prtsc", "sysrq")))
+        add(KeyOption("Scroll Lock", "SCRLK", KeyEvent.KEYCODE_SCROLL_LOCK, "KEYCODE_SCROLL_LOCK", KeyCategory.NAVIGATION, aliases = listOf("scroll lock", "scrlk")))
+        add(KeyOption("Pause / Break", "PAUSE", KeyEvent.KEYCODE_BREAK, "KEYCODE_BREAK", KeyCategory.NAVIGATION, aliases = listOf("pause", "break")))
+
+        // Letters A-Z
+        lettersOrder.forEach { ch ->
+            val hint = letterHints[ch]
+            val code = KeyEvent.KEYCODE_A + (ch - 'A')
+            val label = if (hint != null) "$ch ($hint)" else ch.toString()
+            val aliases = if (hint != null) listOf(ch.lowercase(), hint.lowercase()) else listOf(ch.lowercase())
+            add(KeyOption(label, ch.toString(), code, "KEYCODE_$ch", KeyCategory.LETTERS, aliases = aliases))
+        }
+
+        // Top-row numbers 1-9, 0
+        for (d in 1..9) {
+            add(KeyOption("$d (Hotbar $d)", d.toString(), KeyEvent.KEYCODE_0 + d, "KEYCODE_$d", KeyCategory.NUMBERS, aliases = listOf(d.toString(), "hotbar $d")))
+        }
+        add(KeyOption("0", "0", KeyEvent.KEYCODE_0, "KEYCODE_0", KeyCategory.NUMBERS, aliases = listOf("0", "zero")))
 
         // Function keys F1-F12
         for (f in 1..12) {
             val hint = when (f) {
-                1 -> " (Hide GUI)"
-                3 -> " (Debug)"
-                5 -> " (View)"
-                11 -> " (Fullscreen)"
-                else -> ""
+                1 -> "Hide GUI"
+                3 -> "Debug"
+                5 -> "View"
+                11 -> "Fullscreen"
+                else -> null
             }
-            add(KeyOption("F$f$hint", KeyEvent.KEYCODE_F1 + (f - 1)))
+            val label = if (hint != null) "F$f ($hint)" else "F$f"
+            val aliases = if (hint != null) listOf("f$f", hint.lowercase()) else listOf("f$f")
+            add(KeyOption(label, "F$f", KeyEvent.KEYCODE_F1 + (f - 1), "KEYCODE_F$f", KeyCategory.FUNCTIONS, aliases = aliases))
         }
 
-        // Digits 1-9, 0
-        for (d in 1..9) add(KeyOption("$d (Hotbar $d)", KeyEvent.KEYCODE_1 + (d - 1)))
-        add(KeyOption("0", KeyEvent.KEYCODE_0))
+        // Punctuation & Symbols
+        add(KeyOption("- (Minus / Hyphen)", "-", KeyEvent.KEYCODE_MINUS, "KEYCODE_MINUS", KeyCategory.SYMBOLS, aliases = listOf("-", "minus", "hyphen", "dash")))
+        add(KeyOption("= (Equals / Plus)", "=", KeyEvent.KEYCODE_EQUALS, "KEYCODE_EQUALS", KeyCategory.SYMBOLS, aliases = listOf("=", "equals", "plus")))
+        add(KeyOption("[ (Left Bracket)", "[", KeyEvent.KEYCODE_LEFT_BRACKET, "KEYCODE_LEFT_BRACKET", KeyCategory.SYMBOLS, aliases = listOf("[", "left bracket", "lbracket")))
+        add(KeyOption("] (Right Bracket)", "]", KeyEvent.KEYCODE_RIGHT_BRACKET, "KEYCODE_RIGHT_BRACKET", KeyCategory.SYMBOLS, aliases = listOf("]", "right bracket", "rbracket")))
+        add(KeyOption("\\ (Backslash)", "\\", KeyEvent.KEYCODE_BACKSLASH, "KEYCODE_BACKSLASH", KeyCategory.SYMBOLS, aliases = listOf("\\", "backslash", "pipe")))
+        add(KeyOption("; (Semicolon)", ";", KeyEvent.KEYCODE_SEMICOLON, "KEYCODE_SEMICOLON", KeyCategory.SYMBOLS, aliases = listOf(";", "semicolon", "colon")))
+        add(KeyOption("' (Apostrophe / Quote)", "'", KeyEvent.KEYCODE_APOSTROPHE, "KEYCODE_APOSTROPHE", KeyCategory.SYMBOLS, aliases = listOf("'", "apostrophe", "quote")))
+        add(KeyOption("` (Grave / Tilde)", "`", KeyEvent.KEYCODE_GRAVE, "KEYCODE_GRAVE", KeyCategory.SYMBOLS, aliases = listOf("`", "~", "grave", "tilde", "backquote")))
+        add(KeyOption(", (Comma)", ",", KeyEvent.KEYCODE_COMMA, "KEYCODE_COMMA", KeyCategory.SYMBOLS, aliases = listOf(",", "comma")))
+        add(KeyOption(". (Period / Dot)", ".", KeyEvent.KEYCODE_PERIOD, "KEYCODE_PERIOD", KeyCategory.SYMBOLS, aliases = listOf(".", "period", "dot")))
+        add(KeyOption("/ (Slash / Command)", "/", KeyEvent.KEYCODE_SLASH, "KEYCODE_SLASH", KeyCategory.SYMBOLS, aliases = listOf("/", "slash", "command")))
 
-        // Remaining A-Z letters
-        val common = setOf('W', 'A', 'S', 'D', 'Q', 'E', 'F', 'T')
-        for (ch in 'A'..'Z') {
-            if (ch !in common) {
-                add(KeyOption(ch.toString(), KeyEvent.KEYCODE_A + (ch - 'A')))
-            }
+        // Numpad
+        add(KeyOption("Num Lock", "NUMLK", KeyEvent.KEYCODE_NUM_LOCK, "KEYCODE_NUM_LOCK", KeyCategory.NUMPAD, aliases = listOf("numlock", "num lock")))
+        for (d in 0..9) {
+            add(KeyOption("Numpad $d", "NUM$d", KeyEvent.KEYCODE_NUMPAD_0 + d, "KEYCODE_NUMPAD_$d", KeyCategory.NUMPAD, aliases = listOf("numpad $d", "num $d", "kp$d")))
         }
+        add(KeyOption("Numpad / (Divide)", "NUM /", KeyEvent.KEYCODE_NUMPAD_DIVIDE, "KEYCODE_NUMPAD_DIVIDE", KeyCategory.NUMPAD, aliases = listOf("numpad /", "numpad divide")))
+        add(KeyOption("Numpad * (Multiply)", "NUM *", KeyEvent.KEYCODE_NUMPAD_MULTIPLY, "KEYCODE_NUMPAD_MULTIPLY", KeyCategory.NUMPAD, aliases = listOf("numpad *", "numpad multiply")))
+        add(KeyOption("Numpad - (Subtract)", "NUM -", KeyEvent.KEYCODE_NUMPAD_SUBTRACT, "KEYCODE_NUMPAD_SUBTRACT", KeyCategory.NUMPAD, aliases = listOf("numpad -", "numpad subtract", "num minus")))
+        add(KeyOption("Numpad + (Add)", "NUM +", KeyEvent.KEYCODE_NUMPAD_ADD, "KEYCODE_NUMPAD_ADD", KeyCategory.NUMPAD, aliases = listOf("numpad +", "numpad add", "num plus")))
+        add(KeyOption("Numpad . (Decimal)", "NUM .", KeyEvent.KEYCODE_NUMPAD_DOT, "KEYCODE_NUMPAD_DOT", KeyCategory.NUMPAD, aliases = listOf("numpad .", "numpad dot", "numpad decimal")))
+        add(KeyOption("Numpad Enter", "NUMENT", KeyEvent.KEYCODE_NUMPAD_ENTER, "KEYCODE_NUMPAD_ENTER", KeyCategory.NUMPAD, aliases = listOf("numpad enter", "num enter")))
+        add(KeyOption("Numpad = (Equals)", "NUM =", KeyEvent.KEYCODE_NUMPAD_EQUALS, "KEYCODE_NUMPAD_EQUALS", KeyCategory.NUMPAD, aliases = listOf("numpad =", "numpad equals")))
 
-        // Arrow keys
-        add(KeyOption("UP ARROW", KeyEvent.KEYCODE_DPAD_UP))
-        add(KeyOption("DOWN ARROW", KeyEvent.KEYCODE_DPAD_DOWN))
-        add(KeyOption("LEFT ARROW", KeyEvent.KEYCODE_DPAD_LEFT))
-        add(KeyOption("RIGHT ARROW", KeyEvent.KEYCODE_DPAD_RIGHT))
+        // Mouse & Special Pojav actions
+        add(KeyOption("Left Mouse (PRI / LMB)", "PRI", 0, "BUTTON_PRIMARY", KeyCategory.MOUSE_SPECIAL, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_PRIMARY, aliases = listOf("left mouse", "lmb", "pri", "attack", "primary")))
+        add(KeyOption("Right Mouse (SEC / RMB)", "SEC", 0, "BUTTON_SECONDARY", KeyCategory.MOUSE_SPECIAL, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_SECONDARY, aliases = listOf("right mouse", "rmb", "sec", "use", "place", "secondary")))
+        add(KeyOption("Middle Mouse (MMB)", "MMB", 0, "BUTTON_TERTIARY", KeyCategory.MOUSE_SPECIAL, ActionType.MOUSE_BUTTON, MotionEvent.BUTTON_TERTIARY, aliases = listOf("middle mouse", "mmb", "pick block")))
+        add(KeyOption("Virtual Cursor Toggle (Mouse)", "Mouse", 0, "VIRTUAL_CURSOR", KeyCategory.MOUSE_SPECIAL, ActionType.SPECIAL_CURSOR, aliases = listOf("virtual cursor", "mouse")))
+        add(KeyOption("Touch Point (Screen Tap/Hold)", "TOUCH", 0, "TOUCH_POINT", KeyCategory.MOUSE_SPECIAL, ActionType.TOUCH_POINT, aliases = listOf("touch point", "screen tap")))
+        add(KeyOption("Virtual Joystick (Analog WASD)", "STICK", 0, "JOYSTICK_WASD", KeyCategory.MOUSE_SPECIAL, ActionType.JOYSTICK, aliases = listOf("joystick", "analog")))
+        add(KeyOption("Drawer (Collapsible Stack)", "DRAWER", 0, "DRAWER_STACK", KeyCategory.MOUSE_SPECIAL, ActionType.DRAWER, aliases = listOf("drawer", "stack")))
+        add(KeyOption("Macro (Multi-Step)", "MACRO", 0, "MACRO_SEQUENCE", KeyCategory.MOUSE_SPECIAL, ActionType.MACRO, aliases = listOf("macro", "combo", "sequence")))
+    }
+
+    fun filter(
+        query: String,
+        category: KeyCategory?,
+        scope: KeyPickerScope = KeyPickerScope.ALL
+    ): List<KeyOption> {
+        val scoped = when (scope) {
+            KeyPickerScope.KEY_OR_MOUSE -> all.filter { it.actionType == ActionType.KEY || it.actionType == ActionType.MOUSE_BUTTON }
+            KeyPickerScope.DRAWER_CHILD -> all.filter {
+                it.actionType == ActionType.KEY ||
+                    it.actionType == ActionType.MOUSE_BUTTON ||
+                    it.actionType == ActionType.TOUCH_POINT ||
+                    it.actionType == ActionType.SPECIAL_CURSOR
+            }
+            KeyPickerScope.ALL -> all
+        }
+        val byCat = if (category == null) scoped else scoped.filter { it.category == category }
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return byCat
+        return byCat.filter { opt ->
+            opt.label.lowercase().contains(q) ||
+                opt.shortLabel.lowercase().contains(q) ||
+                opt.keyCodeName.lowercase().contains(q) ||
+                opt.aliases.any { it.lowercase().contains(q) }
+        }
+    }
+
+    fun findByKeyCode(keyCode: Int): KeyOption? =
+        all.firstOrNull { it.actionType == ActionType.KEY && it.keyCode == keyCode }
+
+    fun shouldAutoFillLabel(currentLabel: String): Boolean {
+        val trimmed = currentLabel.trim()
+        if (trimmed.isEmpty()) return true
+        return Regex("^((Button|Key|Sub|Macro)\\s*\\d*|K\\d+|New Key|New Button)$", RegexOption.IGNORE_CASE)
+            .matches(trimmed)
     }
 
     fun describeControl(btn: ControlButtonData): String = when (btn.actionType) {
@@ -293,18 +403,24 @@ object KeyCodeCatalog {
         ActionType.DRAWER -> "DRAWER (${btn.drawerButtons.size} items)"
         ActionType.TOUCH_POINT -> "TOUCH (${(btn.tapXFraction * 100).roundToInt()}%, ${(btn.tapYFraction * 100).roundToInt()}%)"
         ActionType.MACRO -> "MACRO (${btn.macroSteps.size} steps)"
-        ActionType.KEY -> labelForKeyCode(btn.keyCode)
+        ActionType.KEY -> findByKeyCode(btn.keyCode)?.label ?: labelForKeyCode(btn.keyCode)
     }
 
     fun labelForKeyCode(keyCode: Int): String {
+        findByKeyCode(keyCode)?.let { return it.shortLabel }
         val raw = KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")
         return when (keyCode) {
             KeyEvent.KEYCODE_SHIFT_LEFT -> "SHIFT"
             KeyEvent.KEYCODE_SHIFT_RIGHT -> "RSHIFT"
             KeyEvent.KEYCODE_CTRL_LEFT -> "CTRL"
+            KeyEvent.KEYCODE_CTRL_RIGHT -> "RCTRL"
             KeyEvent.KEYCODE_ALT_LEFT -> "ALT"
+            KeyEvent.KEYCODE_ALT_RIGHT -> "RALT"
+            KeyEvent.KEYCODE_META_LEFT -> "WIN"
+            KeyEvent.KEYCODE_META_RIGHT -> "RWIN"
             KeyEvent.KEYCODE_ESCAPE -> "ESC"
             KeyEvent.KEYCODE_DEL -> "BKSP"
+            KeyEvent.KEYCODE_FORWARD_DEL -> "DEL"
             else -> raw
         }
     }

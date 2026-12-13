@@ -1,4 +1,5 @@
-import { ControlButtonData, ControlProfile, GlobalSettings, KeyOption, LaunchAppTarget, MacroStep, PermissionChecklistState } from '../types/controls';
+import { ControlButtonData, ControlProfile, GlobalSettings, LaunchAppTarget, MacroStep, PermissionChecklistState } from '../types/controls';
+export { KEY_CODE_CATALOG } from './keyCatalog';
 
 export const ANDROID_APP_PRESETS: LaunchAppTarget[] = [
   { packageName: 'com.mojang.minecraftpe', label: 'Minecraft' },
@@ -31,43 +32,6 @@ export const DEFAULT_PERMISSIONS: PermissionChecklistState = {
   accessibilityEnabled: true,
   batteryUnrestricted: true,
 };
-
-export const KEY_CODE_CATALOG: KeyOption[] = [
-  { label: 'W (Forward)', keyCode: 51, keyCodeName: 'KEYCODE_W', actionType: 'key', mouseButton: 0 },
-  { label: 'A (Left)', keyCode: 29, keyCodeName: 'KEYCODE_A', actionType: 'key', mouseButton: 0 },
-  { label: 'S (Back)', keyCode: 47, keyCodeName: 'KEYCODE_S', actionType: 'key', mouseButton: 0 },
-  { label: 'D (Right)', keyCode: 32, keyCodeName: 'KEYCODE_D', actionType: 'key', mouseButton: 0 },
-  { label: 'SPACE (Jump)', keyCode: 62, keyCodeName: 'KEYCODE_SPACE', actionType: 'key', mouseButton: 0 },
-  { label: 'SHIFT (Sneak)', keyCode: 59, keyCodeName: 'KEYCODE_SHIFT_LEFT', actionType: 'key', mouseButton: 0 },
-  { label: 'CTRL (Sprint)', keyCode: 113, keyCodeName: 'KEYCODE_CTRL_LEFT', actionType: 'key', mouseButton: 0 },
-  { label: 'Q (Drop)', keyCode: 45, keyCodeName: 'KEYCODE_Q', actionType: 'key', mouseButton: 0 },
-  { label: 'E (Inventory)', keyCode: 33, keyCodeName: 'KEYCODE_E', actionType: 'key', mouseButton: 0 },
-  { label: 'F (Offhand)', keyCode: 34, keyCodeName: 'KEYCODE_F', actionType: 'key', mouseButton: 0 },
-  { label: 'T (Chat)', keyCode: 48, keyCodeName: 'KEYCODE_T', actionType: 'key', mouseButton: 0 },
-  { label: '/ (Command)', keyCode: 76, keyCodeName: 'KEYCODE_SLASH', actionType: 'key', mouseButton: 0 },
-  { label: 'F1 (Hide GUI)', keyCode: 131, keyCodeName: 'KEYCODE_F1', actionType: 'key', mouseButton: 0 },
-  { label: 'F3 (Debug)', keyCode: 133, keyCodeName: 'KEYCODE_F3', actionType: 'key', mouseButton: 0 },
-  { label: 'F5 (View)', keyCode: 135, keyCodeName: 'KEYCODE_F5', actionType: 'key', mouseButton: 0 },
-  { label: 'TAB (Players)', keyCode: 61, keyCodeName: 'KEYCODE_TAB', actionType: 'key', mouseButton: 0 },
-  { label: 'ESC (Pause/Back)', keyCode: 111, keyCodeName: 'KEYCODE_ESCAPE', actionType: 'key', mouseButton: 0 },
-  { label: 'PRI / LMB (Primary Mouse)', keyCode: 0, keyCodeName: 'BUTTON_PRIMARY', actionType: 'mouse_button', mouseButton: 1 },
-  { label: 'SEC / RMB (Secondary Mouse)', keyCode: 0, keyCodeName: 'BUTTON_SECONDARY', actionType: 'mouse_button', mouseButton: 2 },
-  { label: 'MMB (Middle Mouse)', keyCode: 0, keyCodeName: 'BUTTON_TERTIARY', actionType: 'mouse_button', mouseButton: 4 },
-  { label: '1', keyCode: 8, keyCodeName: 'KEYCODE_1', actionType: 'key', mouseButton: 0 },
-  { label: '2', keyCode: 9, keyCodeName: 'KEYCODE_2', actionType: 'key', mouseButton: 0 },
-  { label: '3', keyCode: 10, keyCodeName: 'KEYCODE_3', actionType: 'key', mouseButton: 0 },
-  { label: '4', keyCode: 11, keyCodeName: 'KEYCODE_4', actionType: 'key', mouseButton: 0 },
-  { label: '5', keyCode: 12, keyCodeName: 'KEYCODE_5', actionType: 'key', mouseButton: 0 },
-  { label: '6', keyCode: 13, keyCodeName: 'KEYCODE_6', actionType: 'key', mouseButton: 0 },
-  { label: '7', keyCode: 14, keyCodeName: 'KEYCODE_7', actionType: 'key', mouseButton: 0 },
-  { label: '8', keyCode: 15, keyCodeName: 'KEYCODE_8', actionType: 'key', mouseButton: 0 },
-  { label: '9', keyCode: 16, keyCodeName: 'KEYCODE_9', actionType: 'key', mouseButton: 0 },
-  { label: 'MOUSE (Virtual Cursor)', keyCode: 0, keyCodeName: 'VIRTUAL_CURSOR', actionType: 'special_cursor', mouseButton: 0 },
-  { label: 'TOUCH POINT (Screen Tap/Hold)', keyCode: 0, keyCodeName: 'TOUCH_POINT', actionType: 'touch_point', mouseButton: 0 },
-  { label: 'JOYSTICK (Analog WASD)', keyCode: 0, keyCodeName: 'JOYSTICK_WASD', actionType: 'joystick', mouseButton: 0 },
-  { label: 'DRAWER (Collapsible Stack)', keyCode: 0, keyCodeName: 'DRAWER_STACK', actionType: 'drawer', mouseButton: 0 },
-  { label: 'MACRO (Multi-Step)', keyCode: 0, keyCodeName: 'MACRO_SEQUENCE', actionType: 'macro', mouseButton: 0 },
-];
 
 export const MACRO_TEMPLATES: { name: string; label: string; steps: MacroStep[] }[] = [
   {

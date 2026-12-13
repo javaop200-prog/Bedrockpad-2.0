@@ -18,7 +18,8 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { KEY_CODE_CATALOG, MACRO_TEMPLATES } from '../data/presets';
+import { MACRO_TEMPLATES } from '../data/presets';
+import { findCatalogOption, shouldAutoFillControlLabel } from '../data/keyCatalog';
 import {
   ControlButtonData,
   ControlProfile,
@@ -48,6 +49,7 @@ import {
   PojavTopToolbar,
   ProfilesModal,
 } from './PojavEditorModals';
+import { KeyMappingPickerModal } from './KeyMappingPickerModal';
 
 interface OverlayStudioViewProps {
   profiles: ControlProfile[];
@@ -86,6 +88,9 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [propertiesButtonId, setPropertiesButtonId] = useState<string | null>(null);
+  const [studioPickerTarget, setStudioPickerTarget] = useState<
+    'quick_inspector' | { macroStepId: string; stepIndex: number } | null
+  >(null);
   const [justSaved, setJustSaved] = useState(false);
 
   const [isHudVisible, setIsHudVisible] = useState(true);
@@ -1358,31 +1363,22 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-key-select">
                     Key mapping
                   </label>
-                  <select
+                  <button
                     id="btn-key-select"
-                    value={selectedButton.keyCodeName}
-                    onChange={(e) => {
-                      const opt = KEY_CODE_CATALOG.find((k) => k.keyCodeName === e.target.value);
-                      if (!opt) return;
-                      updateSelectedButton({
-                        actionType: opt.actionType,
-                        keyCode: opt.keyCode,
-                        keyCodeName: opt.keyCodeName,
-                        mouseButton: opt.mouseButton,
-                        macroSteps:
-                          opt.actionType === 'macro' && !selectedButton.macroSteps?.length
-                            ? MACRO_TEMPLATES[0].steps.map((s) => ({ ...s }))
-                            : selectedButton.macroSteps,
-                      });
-                    }}
-                    className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                    type="button"
+                    onClick={() => setStudioPickerTarget('quick_inspector')}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-left text-xs text-slate-100 hover:border-emerald-500/70 focus:border-emerald-500 focus:outline-none cursor-pointer"
                   >
-                    {KEY_CODE_CATALOG.map((k) => (
-                      <option key={k.keyCodeName} value={k.keyCodeName}>
-                        {k.label}
-                      </option>
-                    ))}
-                  </select>
+                    <span className="truncate">
+                      {findCatalogOption(
+                        selectedButton.actionType,
+                        selectedButton.keyCode,
+                        selectedButton.mouseButton,
+                        selectedButton.keyCodeName
+                      )?.label ?? selectedButton.keyCodeName}
+                    </span>
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  </button>
                 </div>
               </div>
 
@@ -1530,40 +1526,24 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                         </select>
 
                         {step.action !== 'delay' && (
-                          <select
+                          <button
+                            type="button"
                             aria-label={`Macro step ${idx + 1} key`}
-                            value={step.keyCodeName}
-                            onChange={(e) => {
-                              const opt = KEY_CODE_CATALOG.find(
-                                (k) => k.keyCodeName === e.target.value
-                              );
-                              if (!opt) return;
-                              const next = (selectedButton.macroSteps ?? []).map((s) =>
-                                s.id === step.id
-                                  ? {
-                                      ...s,
-                                      targetType: (
-                                        opt.actionType === 'mouse_button' ? 'mouse_button' : 'key'
-                                      ) as 'key' | 'mouse_button',
-                                      keyCode: opt.keyCode,
-                                      keyCodeName: opt.keyCodeName,
-                                      mouseButton: opt.mouseButton,
-                                      label: opt.label,
-                                    }
-                                  : s
-                              );
-                              updateSelectedButton({ macroSteps: next });
-                            }}
-                            className="min-w-0 flex-1 rounded border border-white/10 bg-[#131720] px-1.5 py-1 text-[11px] text-slate-200"
+                            onClick={() =>
+                              setStudioPickerTarget({ macroStepId: step.id, stepIndex: idx })
+                            }
+                            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded border border-white/10 bg-[#131720] px-2 py-1 text-left text-[11px] text-slate-200 hover:border-emerald-400/60 cursor-pointer"
                           >
-                            {KEY_CODE_CATALOG.filter(
-                              (k) => k.actionType === 'key' || k.actionType === 'mouse_button'
-                            ).map((k) => (
-                              <option key={k.keyCodeName} value={k.keyCodeName}>
-                                {k.label}
-                              </option>
-                            ))}
-                          </select>
+                            <span className="truncate">
+                              {findCatalogOption(
+                                step.targetType,
+                                step.keyCode,
+                                step.mouseButton,
+                                step.keyCodeName
+                              )?.label ?? step.label}
+                            </span>
+                            <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                          </button>
                         )}
 
                         <input
@@ -1698,6 +1678,67 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
           onClose={() => setPropertiesButtonId(null)}
         />
       )}
+      {studioPickerTarget !== null && selectedButton && (() => {
+        const isQuick = studioPickerTarget === 'quick_inspector';
+        const macroStep =
+          !isQuick
+            ? (selectedButton.macroSteps ?? []).find(
+                (s) => s.id === (studioPickerTarget as { macroStepId: string }).macroStepId
+              )
+            : null;
+        return (
+          <KeyMappingPickerModal
+            title={
+              isQuick
+                ? 'Quick Inspector Key Mapping'
+                : `Macro Step ${(studioPickerTarget as { stepIndex: number }).stepIndex + 1} Key`
+            }
+            scope={isQuick ? 'all' : 'key_or_mouse'}
+            currentKeyCodeName={isQuick ? selectedButton.keyCodeName : macroStep?.keyCodeName}
+            currentActionType={isQuick ? selectedButton.actionType : macroStep?.targetType}
+            currentKeyCode={isQuick ? selectedButton.keyCode : macroStep?.keyCode}
+            currentMouseButton={isQuick ? selectedButton.mouseButton : macroStep?.mouseButton}
+            onSelect={(opt) => {
+              if (isQuick) {
+                updateSelectedButton({
+                  label: shouldAutoFillControlLabel(selectedButton.label)
+                    ? opt.shortLabel
+                    : selectedButton.label,
+                  name: shouldAutoFillControlLabel(selectedButton.name)
+                    ? opt.shortLabel
+                    : selectedButton.name,
+                  actionType: opt.actionType,
+                  keyCode: opt.keyCode,
+                  keyCodeName: opt.keyCodeName,
+                  mouseButton: opt.mouseButton,
+                  macroSteps:
+                    opt.actionType === 'macro' && !selectedButton.macroSteps?.length
+                      ? MACRO_TEMPLATES[0].steps.map((s) => ({ ...s }))
+                      : selectedButton.macroSteps,
+                });
+              } else {
+                const targetId = (studioPickerTarget as { macroStepId: string }).macroStepId;
+                const next = (selectedButton.macroSteps ?? []).map((s) =>
+                  s.id === targetId
+                    ? {
+                        ...s,
+                        targetType: (
+                          opt.actionType === 'mouse_button' ? 'mouse_button' : 'key'
+                        ) as 'key' | 'mouse_button',
+                        keyCode: opt.keyCode,
+                        keyCodeName: opt.keyCodeName,
+                        mouseButton: opt.mouseButton,
+                        label: opt.shortLabel,
+                      }
+                    : s
+                );
+                updateSelectedButton({ macroSteps: next });
+              }
+            }}
+            onClose={() => setStudioPickerTarget(null)}
+          />
+        );
+      })()}
     </div>
   );
 };
