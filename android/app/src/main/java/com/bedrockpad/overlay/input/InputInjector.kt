@@ -2,19 +2,16 @@ package com.bedrockpad.overlay.input
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.SystemClock
-import android.view.InputDevice
-import android.view.KeyCharacterMap
 import android.view.KeyEvent
-import android.view.MotionEvent
 import com.bedrockpad.overlay.service.BedrockAccessibilityService
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import java.io.OutputStreamWriter
-import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ActiveBackend {
     SHIZUKU,
@@ -36,9 +33,8 @@ interface InputBackend {
 class ShizukuInputBackend : InputBackend {
     override val backendType: ActiveBackend = ActiveBackend.SHIZUKU
 
-    private val scopeHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
+    private val scopeHandler = CoroutineExceptionHandler { _, _ -> }
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeHandler)
-    private val inputManagerPermitted = AtomicBoolean(false) // Default to shell process for stability
     private var shellProcess: Process? = null
     private var shellWriter: OutputStreamWriter? = null
 
@@ -58,7 +54,13 @@ class ShizukuInputBackend : InputBackend {
             return shellWriter
         }
         return runCatching {
-            val proc = Shizuku.newProcess(arrayOf("sh"), null, null)
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+            val proc = method.invoke(null, arrayOf("sh"), null, null) as? Process ?: return null
             shellProcess = proc
             ioScope.launch {
                 runCatching { proc.inputStream.bufferedReader().use { r -> r.forEachLine { } } }
@@ -77,10 +79,20 @@ class ShizukuInputBackend : InputBackend {
             writer.write(cmd)
             writer.flush()
         }.onFailure {
+            runCatching { shellWriter?.close() }
             runCatching { shellProcess?.destroy() }
             shellProcess = null
             shellWriter = null
         }
+    }
+
+    @Synchronized
+    fun release() {
+        runCatching { shellWriter?.close() }
+        runCatching { shellProcess?.destroy() }
+        shellProcess = null
+        shellWriter = null
+        ioScope.cancel()
     }
 
     override fun sendKey(keyCode: Int, isDown: Boolean, metaState: Int) {
@@ -187,6 +199,10 @@ class InputInjector(private val context: Context) {
         preferShizuku: Boolean
     ) {
         activeBackend(preferShizuku)?.sendMouseMove(deltaX, deltaY, absX, absY)
+    }
+
+    fun release() {
+        shizukuBackend.release()
     }
 
     companion object {

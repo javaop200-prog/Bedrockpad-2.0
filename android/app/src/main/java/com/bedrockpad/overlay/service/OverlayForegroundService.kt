@@ -45,22 +45,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -77,7 +78,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -223,6 +223,7 @@ class OverlayForegroundService : LifecycleService() {
     private val joystickOffsets = java.util.concurrent.ConcurrentHashMap<String, Offset>()
     private val joystickWasdStates = java.util.concurrent.ConcurrentHashMap<String, WasdDirectionState>()
     private var lastPlayLayoutSignature: String? = null
+    private var preferredActiveProfileId: String? = null
     private var saveProfileJob: Job? = null
     private var pendingBringMenuToFront = false
     private var displayManager: DisplayManager? = null
@@ -288,13 +289,14 @@ class OverlayForegroundService : LifecycleService() {
         serviceScope.launch {
             repository.profilesFlow.collectLatest { list ->
                 profilesState = list
-                val activeId = activeProfileState?.id
-                activeProfileState = list.find { it.id == activeId } ?: list.firstOrNull()
+                val targetId = preferredActiveProfileId ?: activeProfileState?.id
+                activeProfileState = list.find { it.id == targetId } ?: list.firstOrNull()
                 syncOverlayModeWindows()
             }
         }
         serviceScope.launch {
             repository.activeProfileIdFlow.collectLatest { id ->
+                preferredActiveProfileId = id
                 profilesState.find { it.id == id }?.let {
                     activeProfileState = it
                     syncOverlayModeWindows()
@@ -350,6 +352,7 @@ class OverlayForegroundService : LifecycleService() {
         saveProfileJob?.cancel()
         releaseAllActiveKeys()
         detachAllWindows()
+        injector.release()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -593,10 +596,10 @@ class OverlayForegroundService : LifecycleService() {
             globalSwipeableEnabled = swipeMaster
         )
 
-        var overlapsTopCenterMenu = false
-        val menuZoneLeft = (screenW * 0.5f) - 130f * densityScale
-        val menuZoneRight = (screenW * 0.5f) + 130f * densityScale
-        val menuZoneBottom = 80f * densityScale
+        var overlapsSideMenuBall = false
+        val ballZoneLeft = screenW - 76f * densityScale
+        val ballZoneTop = (screenH * 0.5f) - 48f * densityScale
+        val ballZoneBottom = (screenH * 0.5f) + 48f * densityScale
 
         clusters.forEach { cluster ->
             val rawLeft = if (cluster.leftPx.isFinite()) cluster.leftPx else 0f
@@ -611,8 +614,8 @@ class OverlayForegroundService : LifecycleService() {
             val widthPx = max(1, (rawRight - leftPx).roundToInt())
             val heightPx = max(1, (rawBottom - topPx).roundToInt())
 
-            if (!(leftPx + widthPx < menuZoneLeft || leftPx > menuZoneRight || topPx > menuZoneBottom)) {
-                overlapsTopCenterMenu = true
+            if (leftPx + widthPx >= ballZoneLeft && topPx <= ballZoneBottom && topPx + heightPx >= ballZoneTop) {
+                overlapsSideMenuBall = true
             }
 
             val params = WindowManager.LayoutParams(
@@ -649,7 +652,7 @@ class OverlayForegroundService : LifecycleService() {
                 playClusterWindows.add(AttachedPlainWindow(clusterView, params))
             }
         }
-        if (menuChipWindow == null || overlapsTopCenterMenu) {
+        if (menuChipWindow == null || overlapsSideMenuBall) {
             scheduleBringMenuToFront()
         }
     }
@@ -682,6 +685,10 @@ class OverlayForegroundService : LifecycleService() {
                 gravity = Gravity.TOP or Gravity.START
                 x = (virtualCursorPos.x - sizePx / 2f).roundToInt()
                 y = (virtualCursorPos.y - sizePx / 2f).roundToInt()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
             val pointerView = View(overlayUiContext).apply {
                 background = GradientDrawable().apply {
@@ -712,6 +719,10 @@ class OverlayForegroundService : LifecycleService() {
                 gravity = Gravity.TOP or Gravity.START
                 x = (screenW - padW - 24f * density).roundToInt().coerceAtLeast(0)
                 y = (screenH - padH - 72f * density).roundToInt().coerceAtLeast(0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
             val owner = OverlayViewTreeOwner().apply { attachAndResume() }
             val padView = ComposeView(overlayUiContext).apply {
@@ -921,9 +932,14 @@ class OverlayForegroundService : LifecycleService() {
                     modifier = Modifier
                         .padding(end = 8.dp)
                         .widthIn(min = 210.dp, max = 260.dp)
+                        .heightIn(max = 310.dp)
                         .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(12.dp))
                 ) {
-                    Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 8.dp)
+                    ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -1476,7 +1492,7 @@ class OverlayForegroundService : LifecycleService() {
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             return runCatching {
-                if (event.pointerCount <= 0) return false
+                if (!isServiceAlive || event.pointerCount <= 0) return false
                 val swipeMaster = settingsState.swipeableEnabled
                 val swipeThresholdPx = (settingsState.swipeThresholdDp * densityScale).coerceAtLeast(4f)
                 val actionMasked = event.actionMasked
@@ -1574,21 +1590,20 @@ class OverlayForegroundService : LifecycleService() {
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
                         if (actionMasked == MotionEvent.ACTION_CANCEL) {
-                            for (i in 0 until pointerMap.size()) {
-                                releaseTrack(pointerMap.valueAt(i))
-                            }
+                            val tracks = (0 until pointerMap.size()).map { pointerMap.valueAt(it) }
                             pointerMap.clear()
+                            tracks.forEach { releaseTrack(it) }
                             invalidate()
                             return true
                         }
                         val track = pointerMap.get(pointerId)
                         if (track != null) {
-                            releaseTrack(track)
                             pointerMap.remove(pointerId)
+                            releaseTrack(track)
                             invalidate()
                             return true
                         }
-                        return false
+                        return pointerMap.size() > 0
                     }
                 }
                 false
