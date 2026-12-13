@@ -2,19 +2,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
   Eye,
   EyeOff,
-  Grid,
   Keyboard,
-  Lock,
+  Layers,
+  MoreHorizontal,
   MousePointer2,
   Plus,
-  Settings,
+  Sliders,
   Trash2,
-  Unlock,
   Zap,
 } from 'lucide-react';
 import { KEY_CODE_CATALOG, MACRO_TEMPLATES } from '../data/presets';
@@ -33,10 +34,20 @@ import {
   clampButtonPosition,
   cloneButtonInList,
   computeVirtualCursorDelta,
+  getVisibleInteractiveButtons,
   hitTestButton,
+  resolveDrawerChildrenRects,
   resolveJoystickWasd,
   resolveSwipeTransition,
 } from '../utils/layoutEngine';
+import { hexArgbToCssRgba } from '../utils/pojavJsonCodec';
+import {
+  AddControlModal,
+  ControlPropertiesModal,
+  ImportJsonModal,
+  PojavTopToolbar,
+  ProfilesModal,
+} from './PojavEditorModals';
 
 interface OverlayStudioViewProps {
   profiles: ControlProfile[];
@@ -44,8 +55,11 @@ interface OverlayStudioViewProps {
   settings: GlobalSettings;
   permissions: PermissionChecklistState;
   onSelectProfile: (id: string) => void;
+  onCreateProfile: (name: string) => void;
+  onDeleteProfile: (id: string) => void;
   onUpdateProfile: (updated: ControlProfile) => void;
   onUpdateSettings: (next: GlobalSettings) => void;
+  onImportJsonText: (raw: string) => void;
   onExportJson: (profile: ControlProfile) => void;
 }
 
@@ -58,12 +72,22 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   settings,
   permissions,
   onSelectProfile,
+  onCreateProfile,
+  onDeleteProfile,
   onUpdateProfile,
   onUpdateSettings,
+  onImportJsonText,
   onExportJson,
 }) => {
   const [isEditMode, setIsEditMode] = useState(false);
+  const [isToolbarHidden, setIsToolbarHidden] = useState(false);
   const [showSideMenu, setShowSideMenu] = useState(false);
+  const [showProfilesModal, setShowProfilesModal] = useState(false);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [propertiesButtonId, setPropertiesButtonId] = useState<string | null>(null);
+  const [justSaved, setJustSaved] = useState(false);
+
   const [isHudVisible, setIsHudVisible] = useState(true);
   const [isVirtualCursorOn, setIsVirtualCursorOn] = useState(false);
   const [isOnScreenKeyboardOn, setIsOnScreenKeyboardOn] = useState(false);
@@ -73,6 +97,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   );
   const [pressedIds, setPressedIds] = useState<Record<string, boolean>>({});
   const [latchedIds, setLatchedIds] = useState<Record<string, boolean>>({});
+  const [openDrawerIds, setOpenDrawerIds] = useState<Record<string, boolean>>({});
   const [activeHotbarSlot, setActiveHotbarSlot] = useState<number>(1);
   const [virtualCursorPos, setVirtualCursorPos] = useState({ x: CANVAS_W / 2, y: CANVAS_H / 2 });
   const [joystickKnobs, setJoystickKnobs] = useState<Record<string, { xPct: number; yPct: number }>>({});
@@ -86,6 +111,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     buttonId?: string;
     startClientX: number;
     startClientY: number;
+    movedDistance?: number;
     origXPx?: number;
     origYPx?: number;
     lastClientX?: number;
@@ -146,6 +172,13 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   };
 
   const dispatchButtonEvent = (btn: ControlButtonData, isDown: boolean) => {
+    if (btn.actionType === 'drawer') {
+      if (isDown) {
+        setOpenDrawerIds((prev) => ({ ...prev, [btn.id]: !prev[btn.id] }));
+      }
+      return;
+    }
+
     if (btn.actionType === 'special_cursor') {
       if (isDown) {
         setIsVirtualCursorOn((v) => !v);
@@ -159,6 +192,17 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
       } else if (btn.macroLoopWhileHeld) {
         clearMacroTimers();
       }
+      return;
+    }
+
+    if (btn.actionType === 'touch_point') {
+      const tx = Math.round((btn.tapXFraction ?? 0.5) * 100);
+      const ty = Math.round((btn.tapYFraction ?? 0.5) * 100);
+      appendLog(
+        isDown ? 'TOUCH_DOWN' : 'TOUCH_UP',
+        'TOUCH_POINT',
+        `${btn.label} @ (${tx}%, ${ty}%)`
+      );
       return;
     }
 
@@ -187,11 +231,11 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     next: { w: boolean; a: boolean; s: boolean; d: boolean }
   ) => {
     const prev = joystickWasdRef.current[buttonId] ?? { w: false, a: false, s: false, d: false };
-    const entries: Array<{ key: 'w' | 'a' | 's' | 'd'; code: string; kc: number }> = [
-      { key: 'w', code: 'KEYCODE_W', kc: 51 },
-      { key: 'a', code: 'KEYCODE_A', kc: 29 },
-      { key: 's', code: 'KEYCODE_S', kc: 47 },
-      { key: 'd', code: 'KEYCODE_D', kc: 32 },
+    const entries: Array<{ key: 'w' | 'a' | 's' | 'd'; code: string }> = [
+      { key: 'w', code: 'KEYCODE_W' },
+      { key: 'a', code: 'KEYCODE_A' },
+      { key: 's', code: 'KEYCODE_S' },
+      { key: 'd', code: 'KEYCODE_D' },
     ];
     for (const item of entries) {
       if (prev[item.key] !== next[item.key]) {
@@ -236,7 +280,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) return;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) return;
       const upper = e.key === ' ' ? 'SPACE' : e.key.toUpperCase();
       const match = activeProfile.buttons.find((b) => b.label.toUpperCase() === upper);
       if (match) {
@@ -277,9 +321,26 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     };
   };
 
+  const findVisibleButtonById = (id: string): ControlButtonData | undefined => {
+    const interactive = getVisibleInteractiveButtons(
+      activeProfile.buttons,
+      CANVAS_W,
+      CANVAS_H,
+      openDrawerIds
+    );
+    return interactive.find((b) => b.id === id);
+  };
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const { x, y } = toCanvasCoords(e.clientX, e.clientY);
-    const hit = hitTestButton(activeProfile.buttons, x, y, CANVAS_W, CANVAS_H);
+    const hit = hitTestButton(
+      activeProfile.buttons,
+      x,
+      y,
+      CANVAS_W,
+      CANVAS_H,
+      isEditMode ? {} : openDrawerIds
+    );
 
     if (isEditMode) {
       if (hit) {
@@ -289,6 +350,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
           buttonId: hit.id,
           startClientX: e.clientX,
           startClientY: e.clientY,
+          movedDistance: 0,
           origXPx: hit.xFraction * CANVAS_W,
           origYPx: hit.yFraction * CANVAS_H,
         };
@@ -300,6 +362,11 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     }
 
     if (hit) {
+      if (hit.actionType === 'drawer') {
+        dispatchButtonEvent(hit, true);
+        return;
+      }
+
       if (hit.actionType === 'joystick') {
         updateJoystickAtCanvasCoords(hit, x, y);
         dragStateRef.current = {
@@ -369,6 +436,10 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     if (drag.mode === 'edit-drag' && drag.buttonId) {
       const targetBtn = activeProfile.buttons.find((b) => b.id === drag.buttonId);
       if (!targetBtn) return;
+      const dist = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
+      drag.movedDistance = Math.max(drag.movedDistance ?? 0, dist);
+      if ((drag.movedDistance ?? 0) <= 4) return;
+
       const dx = (e.clientX - drag.startClientX) * scaleX;
       const dy = (e.clientY - drag.startClientY) * scaleY;
       const nextPos = clampButtonPosition(
@@ -384,7 +455,14 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
       onUpdateProfile({
         ...activeProfile,
         buttons: activeProfile.buttons.map((b) =>
-          b.id === targetBtn.id ? { ...b, ...nextPos } : b
+          b.id === targetBtn.id
+            ? {
+                ...b,
+                ...nextPos,
+                xExpression: `${nextPos.xFraction.toFixed(4)} * \${screen_width}`,
+                yExpression: `${nextPos.yFraction.toFixed(4)} * \${screen_height}`,
+              }
+            : b
         ),
       });
       return;
@@ -413,7 +491,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
         distDp,
         settings.swipeThresholdDp,
         Boolean(drag.swipeChainActive),
-        settings.swipeableEnabled
+        settings.swipeableEnabled,
+        openDrawerIds
       );
 
       if (transition.releasedButton) {
@@ -469,11 +548,14 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
 
   const handleCanvasPointerUp = () => {
     const drag = dragStateRef.current;
+    if (drag?.mode === 'edit-drag' && drag.buttonId && (drag.movedDistance ?? 0) <= 4) {
+      setPropertiesButtonId(drag.buttonId);
+    }
     if (drag?.mode === 'joystick-move' && drag.buttonId) {
       releaseJoystick(drag.buttonId);
     }
     if (drag?.mode === 'play-swipe' && drag.activeSwipeButtonId) {
-      const btn = activeProfile.buttons.find((b) => b.id === drag.activeSwipeButtonId);
+      const btn = findVisibleButtonById(drag.activeSwipeButtonId);
       if (btn && btn.triggerMode === 'momentary') {
         setPressedIds((prev) => {
           const next = { ...prev };
@@ -487,6 +569,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
   };
 
   const selectedButton = activeProfile.buttons.find((b) => b.id === selectedButtonId) ?? null;
+  const propertiesButton =
+    activeProfile.buttons.find((b) => b.id === propertiesButtonId) ?? null;
 
   const updateSelectedButton = (patch: Partial<ControlButtonData>) => {
     if (!selectedButton) return;
@@ -498,35 +582,139 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     });
   };
 
-  const addCustomButton = () => {
-    const id = `btn_${Date.now()}`;
-    const created: ControlButtonData = {
-      id,
-      name: 'Custom Key',
-      label: 'F3',
-      actionType: 'key',
-      keyCode: 133,
-      keyCodeName: 'KEYCODE_F3',
-      mouseButton: 0,
-      xFraction: 0.48,
-      yFraction: 0.42,
-      widthDp: 58,
-      heightDp: 56,
-      cornerRadiusDp: 2,
-      bgOpacity: 0.52,
-      bgColorHex: '#22252A',
-      strokeWidthDp: 1,
-      strokeColorHex: '#525866',
-      textColorHex: '#F8FAFC',
-      triggerMode: 'momentary',
-      swipeable: true,
-      swipeGroup: null,
-    };
+  const addControlByType = (type: 'button' | 'joystick' | 'drawer') => {
+    const id = `${type}_${Date.now()}`;
+    let created: ControlButtonData;
+    if (type === 'joystick') {
+      created = {
+        id,
+        name: 'Joystick',
+        label: 'STICK',
+        actionType: 'joystick',
+        keyCode: 0,
+        keyCodeName: 'JOYSTICK_WASD',
+        mouseButton: 0,
+        xFraction: 0.42,
+        yFraction: 0.38,
+        xExpression: '0.4200 * ${screen_width}',
+        yExpression: '0.3800 * ${screen_height}',
+        widthDp: 120,
+        heightDp: 120,
+        cornerRadiusDp: 999,
+        bgOpacity: 0.45,
+        bgColorHex: '#4D000000',
+        strokeWidthDp: 1,
+        strokeColorHex: '#88FFFFFF',
+        textColorHex: '#FFFFFFFF',
+        triggerMode: 'momentary',
+        swipeable: false,
+        swipeGroup: null,
+      };
+    } else if (type === 'drawer') {
+      created = {
+        id,
+        name: 'Drawer',
+        label: 'Stack',
+        actionType: 'drawer',
+        keyCode: 0,
+        keyCodeName: 'DRAWER_STACK',
+        mouseButton: 0,
+        xFraction: 0.48,
+        yFraction: 0.30,
+        xExpression: '0.4800 * ${screen_width}',
+        yExpression: '0.3000 * ${screen_height}',
+        widthDp: 68,
+        heightDp: 42,
+        cornerRadiusDp: 2,
+        bgOpacity: 0.52,
+        bgColorHex: '#4D000000',
+        strokeWidthDp: 1,
+        strokeColorHex: '#FFFFFFFF',
+        textColorHex: '#FFFFFFFF',
+        triggerMode: 'momentary',
+        swipeable: false,
+        swipeGroup: null,
+        drawerOrientation: 'VERTICAL',
+        drawerButtons: [
+          {
+            id: `${id}_sub1`,
+            name: 'PRI',
+            label: 'PRI',
+            actionType: 'mouse_button',
+            keyCode: 0,
+            keyCodeName: 'BUTTON_PRIMARY',
+            mouseButton: 1,
+            xFraction: 0,
+            yFraction: 0,
+            widthDp: 68,
+            heightDp: 40,
+            cornerRadiusDp: 2,
+            bgOpacity: 0.55,
+            bgColorHex: '#4D000000',
+            strokeWidthDp: 1,
+            strokeColorHex: '#FFFFFFFF',
+            textColorHex: '#FFFFFFFF',
+            triggerMode: 'momentary',
+            swipeable: true,
+            swipeGroup: 'drawer',
+          },
+          {
+            id: `${id}_sub2`,
+            name: 'SEC',
+            label: 'SEC',
+            actionType: 'mouse_button',
+            keyCode: 0,
+            keyCodeName: 'BUTTON_SECONDARY',
+            mouseButton: 2,
+            xFraction: 0,
+            yFraction: 0,
+            widthDp: 68,
+            heightDp: 40,
+            cornerRadiusDp: 2,
+            bgOpacity: 0.55,
+            bgColorHex: '#4D000000',
+            strokeWidthDp: 1,
+            strokeColorHex: '#FFFFFFFF',
+            textColorHex: '#FFFFFFFF',
+            triggerMode: 'momentary',
+            swipeable: true,
+            swipeGroup: 'drawer',
+          },
+        ],
+      };
+    } else {
+      created = {
+        id,
+        name: 'Custom',
+        label: 'F3',
+        actionType: 'key',
+        keyCode: 133,
+        keyCodeName: 'KEYCODE_F3',
+        mouseButton: 0,
+        xFraction: 0.48,
+        yFraction: 0.42,
+        xExpression: '0.4800 * ${screen_width}',
+        yExpression: '0.4200 * ${screen_height}',
+        widthDp: 58,
+        heightDp: 50,
+        cornerRadiusDp: 2,
+        bgOpacity: 0.52,
+        bgColorHex: '#4D000000',
+        strokeWidthDp: 1,
+        strokeColorHex: '#FFFFFFFF',
+        textColorHex: '#FFFFFFFF',
+        triggerMode: 'momentary',
+        swipeable: true,
+        swipeGroup: null,
+      };
+    }
+
     onUpdateProfile({
       ...activeProfile,
       buttons: [...activeProfile.buttons, created],
     });
     setSelectedButtonId(id);
+    setShowAddModal(false);
     setIsEditMode(true);
   };
 
@@ -543,14 +731,16 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
       mouseButton: 0,
       xFraction: 0.45,
       yFraction: 0.34,
+      xExpression: '0.4500 * ${screen_width}',
+      yExpression: '0.3400 * ${screen_height}',
       widthDp: 62,
       heightDp: 48,
       cornerRadiusDp: 2,
       bgOpacity: 0.52,
-      bgColorHex: '#22252A',
+      bgColorHex: '#4D000000',
       strokeWidthDp: 1,
-      strokeColorHex: '#525866',
-      textColorHex: '#F8FAFC',
+      strokeColorHex: '#FFFFFFFF',
+      textColorHex: '#FFFFFFFF',
       triggerMode: 'momentary',
       swipeable: false,
       swipeGroup: null,
@@ -565,30 +755,130 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
     setIsEditMode(true);
   };
 
-  const duplicateSelectedButton = () => {
-    if (!selectedButton) return;
+  const duplicateButtonById = (id: string) => {
     const { buttons, cloned } = cloneButtonInList(
       activeProfile.buttons,
-      selectedButton.id,
+      id,
       CANVAS_W,
       CANVAS_H
     );
     if (!cloned) return;
-    onUpdateProfile({
-      ...activeProfile,
-      buttons,
-    });
+    onUpdateProfile({ ...activeProfile, buttons });
     setSelectedButtonId(cloned.id);
+    setPropertiesButtonId(null);
   };
 
-  const deleteSelectedButton = () => {
-    if (!selectedButton) return;
-    const remaining = activeProfile.buttons.filter((b) => b.id !== selectedButton.id);
-    onUpdateProfile({
-      ...activeProfile,
-      buttons: remaining,
-    });
+  const deleteButtonById = (id: string) => {
+    const remaining = activeProfile.buttons.filter((b) => b.id !== id);
+    onUpdateProfile({ ...activeProfile, buttons: remaining });
     setSelectedButtonId(remaining[0]?.id ?? null);
+    setPropertiesButtonId(null);
+  };
+
+  const handleSaveProfileToolbar = () => {
+    onUpdateProfile({ ...activeProfile, updatedAtEpochMs: Date.now() });
+    setJustSaved(true);
+    window.setTimeout(() => setJustSaved(false), 1500);
+  };
+
+  const renderOverlayTile = (
+    btn: ControlButtonData,
+    leftPx: number,
+    topPx: number,
+    widthPx: number,
+    heightPx: number,
+    isDrawerChild = false
+  ) => {
+    const isPressed = Boolean(pressedIds[btn.id] || latchedIds[btn.id]);
+    const isSelected = isEditMode && selectedButtonId === btn.id;
+    const isMacro = btn.actionType === 'macro';
+    const isJoystick = btn.actionType === 'joystick';
+    const isDrawer = btn.actionType === 'drawer';
+    const isDrawerOpen = Boolean(openDrawerIds[btn.id]);
+    const leftPct = ((leftPx / CANVAS_W) * 100).toFixed(2);
+    const topPct = ((topPx / CANVAS_H) * 100).toFixed(2);
+    const widthPct = ((widthPx / CANVAS_W) * 100).toFixed(2);
+    const heightPct = ((heightPx / CANVAS_H) * 100).toFixed(2);
+    const knob = joystickKnobs[btn.id] ?? { xPct: 0, yPct: 0 };
+
+    const displayLabel =
+      btn.actionType === 'special_cursor' && btn.label.toLowerCase() === 'mouse'
+        ? isVirtualCursorOn
+          ? 'Mouse ON'
+          : 'Mouse OFF'
+        : btn.label;
+
+    const resolvedBgColor =
+      isPressed && !isJoystick
+        ? 'rgba(255, 255, 255, 0.28)'
+        : isDrawer && isDrawerOpen && !isEditMode
+        ? 'rgba(245, 158, 11, 0.26)'
+        : hexArgbToCssRgba(btn.bgColorHex, btn.bgOpacity, '0, 0, 0');
+
+    const resolvedBorderColor = isSelected
+      ? '#38BDF8'
+      : isDrawer && isDrawerOpen && !isEditMode
+      ? '#FBBF24'
+      : hexArgbToCssRgba(btn.strokeColorHex, 1, '255, 255, 255');
+
+    return (
+      <div
+        key={btn.id}
+        data-testid={`overlay-btn-${btn.id}`}
+        style={{
+          left: `${leftPct}%`,
+          top: `${topPct}%`,
+          width: `${widthPct}%`,
+          height: `${heightPct}%`,
+          borderRadius: isJoystick ? '9999px' : `${btn.cornerRadiusDp}px`,
+          backgroundColor: resolvedBgColor,
+          borderWidth: `${isSelected ? 2 : btn.strokeWidthDp}px`,
+          borderColor: resolvedBorderColor,
+          color: hexArgbToCssRgba(btn.textColorHex || '#FFFFFFFF', 1, '255, 255, 255'),
+        }}
+        className={`absolute z-20 flex items-center justify-center border font-sans text-[9px] font-medium tracking-tight backdrop-blur-[1px] transition-colors sm:text-[11px] lg:text-xs ${
+          isEditMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+        } ${isDrawerChild ? 'shadow-md' : ''}`}
+      >
+        {isJoystick ? (
+          <div
+            data-testid={`joystick-knob-${btn.id}`}
+            style={{
+              transform: `translate(${knob.xPct}%, ${knob.yPct}%)`,
+            }}
+            className="pointer-events-none h-[36%] w-[36%] rounded-full bg-[#D1D5DB]/85 shadow-sm"
+          />
+        ) : (
+          <span className="flex items-center gap-0.5 truncate px-1">
+            <span className="truncate">{displayLabel}</span>
+            {isDrawer &&
+              (isDrawerOpen && !isEditMode ? (
+                <ChevronDown className="h-2.5 w-2.5 shrink-0 text-amber-300" />
+              ) : (
+                <ChevronRight className="h-2.5 w-2.5 shrink-0 text-slate-300" />
+              ))}
+          </span>
+        )}
+        {isEditMode && btn.swipeable && !isJoystick && !isDrawer && (
+          <ArrowLeftRight
+            aria-hidden="true"
+            className="pointer-events-none absolute right-0.5 top-0.5 h-2.5 w-2.5 text-sky-300/80"
+          />
+        )}
+        {isMacro && isEditMode && (
+          <Zap
+            aria-hidden="true"
+            className="pointer-events-none absolute left-0.5 top-0.5 h-2.5 w-2.5 text-slate-300/85"
+          />
+        )}
+        {isDrawer && isEditMode && (
+          <Layers
+            aria-hidden="true"
+            className="pointer-events-none absolute left-0.5 top-0.5 h-2.5 w-2.5 text-amber-300/90"
+          />
+        )}
+      </div>
+    );
   };
 
   return (
@@ -627,11 +917,14 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
 
           <button
             type="button"
-            onClick={addCustomButton}
+            onClick={() => {
+              setIsEditMode(true);
+              setShowAddModal(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#131720] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" />
-            Add Button
+            Add Control
           </button>
 
           <button
@@ -684,19 +977,15 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   </linearGradient>
                 </defs>
                 <rect width="920" height="518" fill="url(#mcSky)" />
-                {/* Distant voxel mountains */}
                 <path
                   d="M0 320 L110 250 L200 290 L320 210 L450 280 L580 220 L710 270 L830 230 L920 280 L920 518 L0 518 Z"
                   fill="#23374D"
                 />
-                {/* Grass terrain plane */}
                 <rect x="0" y="340" width="920" height="178" fill="#2D5A36" />
                 <rect x="0" y="340" width="920" height="12" fill="#3F7A47" />
-                {/* Voxel blocks */}
                 <rect x="640" y="290" width="52" height="52" fill="#4E7E46" stroke="#223A22" strokeWidth="2" />
                 <rect x="692" y="290" width="52" height="52" fill="#6D543D" stroke="#2D2218" strokeWidth="2" />
                 <rect x="692" y="238" width="52" height="52" fill="#4E7E46" stroke="#223A22" strokeWidth="2" />
-                {/* Crosshair */}
                 <line x1="452" y1="259" x2="468" y2="259" stroke="#F8FAFC" strokeWidth="2" strokeOpacity="0.8" />
                 <line x1="460" y1="251" x2="460" y2="267" stroke="#F8FAFC" strokeWidth="2" strokeOpacity="0.8" />
               </svg>
@@ -719,174 +1008,200 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                 />
               )}
 
-              {/* Floating Ball on the Side */}
+              {/* Smooth Floating Ball + Side Menu on the Side */}
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute right-3 top-1/2 z-30 flex -translate-y-1/2 items-center gap-2 select-none"
+                className="pointer-events-none absolute right-3 top-1/2 z-30 flex -translate-y-1/2 items-center gap-2 select-none"
               >
-                {/* Side Action Drawer */}
-                {showSideMenu && !isEditMode && (
-                  <div className="flex flex-col gap-1 rounded-xl border border-white/15 bg-[#131720]/95 p-2 shadow-2xl backdrop-blur-md min-w-[190px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsEditMode(true);
-                        setShowSideMenu(false);
-                      }}
-                      className="flex items-center gap-2 rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer text-left"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                      Enable Edit Mode
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        addCustomButton();
-                        setShowSideMenu(false);
-                      }}
-                      className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
-                    >
-                      <Plus className="h-3.5 w-3.5 text-emerald-400" />
-                      Add New Button
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onUpdateSettings({ ...settings, swipeableEnabled: !settings.swipeableEnabled });
-                      }}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
-                        Swipeable
-                      </span>
-                      <span className={`font-bold ${settings.swipeableEnabled ? 'text-emerald-400' : 'text-slate-400'}`}>
-                        {settings.swipeableEnabled ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsVirtualCursorOn((v) => !v)}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <MousePointer2 className="h-3.5 w-3.5 text-slate-400" />
-                        Virtual Mouse
-                      </span>
-                      <span className={`font-bold ${isVirtualCursorOn ? 'text-sky-300' : 'text-slate-400'}`}>
-                        {isVirtualCursorOn ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsOnScreenKeyboardOn((v) => !v)}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Keyboard className="h-3.5 w-3.5 text-slate-400" />
-                        Keyboard (IME)
-                      </span>
-                      <span className={`font-bold ${isOnScreenKeyboardOn ? 'text-amber-300' : 'text-slate-400'}`}>
-                        {isOnScreenKeyboardOn ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsHudVisible((v) => !v)}
-                      className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
-                    >
-                      {isHudVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                      {isHudVisible ? 'Hide HUD' : 'Show HUD'}
-                    </button>
-                  </div>
-                )}
-
-                {/* Circular Floating Ball Button */}
-                <button
-                  type="button"
-                  data-testid="side-floating-ball"
-                  onClick={() => {
-                    if (isEditMode) {
-                      setIsEditMode(false);
-                      setSelectedButtonId(null);
-                    } else {
-                      setIsEditMode(true);
-                      setShowSideMenu(false);
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setShowSideMenu((v) => !v);
-                  }}
-                  aria-label={isEditMode ? 'Save and return to normal use' : 'Enable Edit Mode'}
-                  title={isEditMode ? 'Click to Save Changes & Return to normal play' : 'Click to Enable Edit Mode (Resize, move, add buttons)'}
-                  className={`relative flex h-12 w-12 items-center justify-center rounded-full shadow-2xl transition-all duration-200 cursor-pointer ${
-                    isEditMode
-                      ? 'bg-emerald-500 text-slate-950 ring-4 ring-emerald-400/40 hover:bg-emerald-400 scale-105'
-                      : 'border-2 border-sky-400/60 bg-[#141A24]/92 text-sky-300 hover:border-sky-400 hover:scale-105'
+                {/* Smooth GPU-style animated Side Action Drawer */}
+                <div
+                  aria-hidden={!(showSideMenu && !isEditMode)}
+                  className={`flex flex-col gap-1 rounded-xl border border-white/15 bg-[#131720]/95 p-2 shadow-2xl backdrop-blur-md min-w-[195px] origin-right transition-all duration-200 ease-out ${
+                    showSideMenu && !isEditMode
+                      ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto'
+                      : 'opacity-0 scale-95 translate-x-3 pointer-events-none invisible'
                   }`}
                 >
-                  {isEditMode ? (
-                    <Check className="h-6 w-6 stroke-[2.5]" />
-                  ) : (
-                    <Edit3 className="h-5 w-5" />
-                  )}
-                  <span
-                    className={`absolute -bottom-1 rounded-full px-1.5 text-[9px] font-bold tracking-wider ${
-                      isEditMode ? 'bg-slate-950 text-emerald-300' : 'bg-sky-500 text-slate-950'
-                    }`}
-                  >
-                    {isEditMode ? 'SAVE' : 'EDIT'}
-                  </span>
-                </button>
-              </div>
-
-              {/* Edit Mode Top Toolbar */}
-              {isEditMode && (
-                <div
-                  onPointerDown={(e) => e.stopPropagation()}
-                  className="absolute left-1/2 top-2.5 z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-white/15 bg-[#131720]/90 px-3 py-1.5 shadow-xl backdrop-blur-md"
-                >
-                  <span className="text-[11px] font-medium text-slate-200 hidden sm:inline">
-                    Edit Mode: Drag to move · Tap to resize
-                  </span>
                   <button
                     type="button"
-                    onClick={addCustomButton}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202C] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => {
+                      setIsEditMode(true);
+                      setShowSideMenu(false);
+                    }}
+                    className="flex items-center gap-2 rounded-lg bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer text-left"
                   >
-                    <Plus className="h-3 w-3 text-emerald-400" />
-                    Add Button
+                    <Edit3 className="h-3.5 w-3.5" />
+                    Enable Edit Mode
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => {
+                      setIsEditMode(true);
+                      setShowAddModal(true);
+                      setShowSideMenu(false);
+                    }}
+                    className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                    Add New Control
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => {
                       onUpdateSettings({
                         ...settings,
-                        gridSnapEnabled: !settings.gridSnapEnabled,
-                      })
-                    }
-                    className={`rounded-lg px-2 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                      settings.gridSnapEnabled
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                        : 'border border-white/10 text-slate-400 hover:bg-white/10'
-                    }`}
+                        swipeableEnabled: !settings.swipeableEnabled,
+                      });
+                    }}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
                   >
-                    <Grid className="h-3 w-3 inline mr-1" />
-                    Grid Snap
+                    <span className="flex items-center gap-1.5">
+                      <ArrowLeftRight className="h-3.5 w-3.5 text-slate-400" />
+                      Swipeable
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        settings.swipeableEnabled ? 'text-emerald-400' : 'text-slate-400'
+                      }`}
+                    >
+                      {settings.swipeableEnabled ? 'ON' : 'OFF'}
+                    </span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsEditMode(false);
-                      setSelectedButtonId(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1 text-xs font-bold text-slate-950 hover:bg-emerald-400 cursor-pointer shadow-md"
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => setIsVirtualCursorOn((v) => !v)}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
                   >
-                    <Check className="h-3.5 w-3.5 stroke-[2.5]" />
-                    Save &amp; Return
+                    <span className="flex items-center gap-1.5">
+                      <MousePointer2 className="h-3.5 w-3.5 text-slate-400" />
+                      Virtual Mouse
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        isVirtualCursorOn ? 'text-sky-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {isVirtualCursorOn ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => setIsOnScreenKeyboardOn((v) => !v)}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Keyboard className="h-3.5 w-3.5 text-slate-400" />
+                      Keyboard (IME)
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        isOnScreenKeyboardOn ? 'text-amber-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {isOnScreenKeyboardOn ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={showSideMenu && !isEditMode ? 0 : -1}
+                    onClick={() => setIsHudVisible((v) => !v)}
+                    className="flex items-center gap-2 rounded-lg border border-white/8 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10 cursor-pointer text-left"
+                  >
+                    {isHudVisible ? (
+                      <Eye className="h-3.5 w-3.5" />
+                    ) : (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    )}
+                    {isHudVisible ? 'Hide HUD' : 'Show HUD'}
                   </button>
                 </div>
+
+                {/* Circular Floating Ball & Quick Menu Trigger */}
+                <div className="pointer-events-auto flex flex-col items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="side-floating-ball"
+                    onClick={() => {
+                      if (isEditMode) {
+                        setIsEditMode(false);
+                        setSelectedButtonId(null);
+                        setPropertiesButtonId(null);
+                      } else {
+                        setIsEditMode(true);
+                        setShowSideMenu(false);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setShowSideMenu((v) => !v);
+                    }}
+                    aria-label={isEditMode ? 'Save and return to normal use' : 'Enable Edit Mode'}
+                    title={
+                      isEditMode
+                        ? 'Click to Save Changes & Return to normal play'
+                        : 'Click to Enable Edit Mode (Drag, tap to edit properties, or add controls)'
+                    }
+                    className={`relative flex h-12 w-12 items-center justify-center rounded-full shadow-2xl transition-all duration-200 ease-out cursor-pointer ${
+                      isEditMode
+                        ? 'bg-emerald-500 text-slate-950 ring-4 ring-emerald-400/40 hover:bg-emerald-400 scale-105'
+                        : 'border-2 border-sky-400/60 bg-[#141A24]/92 text-sky-300 hover:border-sky-400 hover:scale-105'
+                    }`}
+                  >
+                    {isEditMode ? (
+                      <Check className="h-6 w-6 stroke-[2.5]" />
+                    ) : (
+                      <Edit3 className="h-5 w-5" />
+                    )}
+                    <span
+                      className={`absolute -bottom-1 rounded-full px-1.5 text-[9px] font-bold tracking-wider ${
+                        isEditMode ? 'bg-slate-950 text-emerald-300' : 'bg-sky-500 text-slate-950'
+                      }`}
+                    >
+                      {isEditMode ? 'SAVE' : 'EDIT'}
+                    </span>
+                  </button>
+
+                  {!isEditMode && (
+                    <button
+                      type="button"
+                      data-testid="floating-ball-menu-toggle"
+                      aria-label={showSideMenu ? 'Collapse floating ball menu' : 'Expand floating ball menu'}
+                      aria-expanded={showSideMenu}
+                      onClick={() => setShowSideMenu((v) => !v)}
+                      className="flex h-6 w-9 items-center justify-center rounded-full border border-white/15 bg-[#141A24]/90 text-slate-300 hover:border-sky-400/60 hover:text-sky-300 transition-colors cursor-pointer"
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* PojavLauncher-Style Top Control Editor Toolbar */}
+              {isEditMode && (
+                <PojavTopToolbar
+                  profiles={profiles}
+                  activeProfile={activeProfile}
+                  isHidden={isToolbarHidden}
+                  justSaved={justSaved}
+                  onSelectProfile={onSelectProfile}
+                  onOpenProfiles={() => setShowProfilesModal(true)}
+                  onToggleHidden={() => setIsToolbarHidden((v) => !v)}
+                  onOpenAdd={() => setShowAddModal(true)}
+                  onSave={handleSaveProfileToolbar}
+                  onOpenImport={() => setShowImportModal(true)}
+                  onExport={() => onExportJson(activeProfile)}
+                  onCloseEditMode={() => {
+                    setIsEditMode(false);
+                    setIsToolbarHidden(false);
+                    setSelectedButtonId(null);
+                    setPropertiesButtonId(null);
+                  }}
+                />
               )}
 
               {/* Simulated Android On-Screen Keyboard (IME) layer beneath floating overlay buttons */}
@@ -930,80 +1245,30 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                 </div>
               )}
 
-              {/* Floating Overlay Virtual Buttons & Joystick (z-20 sits cleanly OVER on-screen keyboard) */}
+              {/* Floating Overlay Virtual Buttons, Drawers & Joystick */}
               {(isHudVisible || isEditMode) &&
                 activeProfile.buttons.map((btn) => {
-                  const isPressed = Boolean(pressedIds[btn.id] || latchedIds[btn.id]);
-                  const isSelected = isEditMode && selectedButtonId === btn.id;
-                  const isMacro = btn.actionType === 'macro';
-                  const isJoystick = btn.actionType === 'joystick';
-                  const leftPct = (btn.xFraction * 100).toFixed(2);
-                  const topPct = (btn.yFraction * 100).toFixed(2);
-                  const widthPct = ((btn.widthDp / CANVAS_W) * 100).toFixed(2);
-                  const heightPct = ((btn.heightDp / CANVAS_H) * 100).toFixed(2);
-                  const knob = joystickKnobs[btn.id] ?? { xPct: 0, yPct: 0 };
-
-                  const displayLabel =
-                    btn.actionType === 'special_cursor' && btn.label.toLowerCase() === 'mouse'
-                      ? isVirtualCursorOn
-                        ? 'Mouse ON'
-                        : 'Mouse OFF'
-                      : btn.label;
-
-                  const resolvedBorderColor = isSelected
-                    ? '#38BDF8'
-                    : btn.strokeColorHex === '#525866'
-                    ? 'rgba(255, 255, 255, 0.22)'
-                    : btn.strokeColorHex;
+                  const leftPx = btn.xFraction * CANVAS_W;
+                  const topPx = btn.yFraction * CANVAS_H;
+                  const drawerChildren =
+                    !isEditMode && btn.actionType === 'drawer' && openDrawerIds[btn.id]
+                      ? resolveDrawerChildrenRects(btn, CANVAS_W, CANVAS_H, 1)
+                      : [];
 
                   return (
-                    <div
-                      key={btn.id}
-                      data-testid={`overlay-btn-${btn.id}`}
-                      style={{
-                        left: `${leftPct}%`,
-                        top: `${topPct}%`,
-                        width: `${widthPct}%`,
-                        height: `${heightPct}%`,
-                        borderRadius: isJoystick ? '9999px' : `${btn.cornerRadiusDp}px`,
-                        backgroundColor:
-                          isPressed && !isJoystick
-                            ? 'rgba(255, 255, 255, 0.28)'
-                            : `${btn.bgColorHex}${Math.round(btn.bgOpacity * 255)
-                                .toString(16)
-                                .padStart(2, '0')}`,
-                        borderWidth: `${isSelected ? 2 : btn.strokeWidthDp}px`,
-                        borderColor: resolvedBorderColor,
-                        color: btn.textColorHex,
-                      }}
-                      className={`absolute z-20 flex items-center justify-center border font-sans text-[9px] font-medium tracking-tight backdrop-blur-[1px] transition-colors sm:text-[11px] lg:text-xs ${
-                        isEditMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-                      }`}
-                    >
-                      {isJoystick ? (
-                        <div
-                          data-testid={`joystick-knob-${btn.id}`}
-                          style={{
-                            transform: `translate(${knob.xPct}%, ${knob.yPct}%)`,
-                          }}
-                          className="pointer-events-none h-[36%] w-[36%] rounded-full bg-[#D1D5DB]/85 shadow-sm"
-                        />
-                      ) : (
-                        <span className="truncate px-1">{displayLabel}</span>
+                    <React.Fragment key={btn.id}>
+                      {renderOverlayTile(btn, leftPx, topPx, btn.widthDp, btn.heightDp, false)}
+                      {drawerChildren.map((item) =>
+                        renderOverlayTile(
+                          item.child,
+                          item.leftPx,
+                          item.topPx,
+                          item.widthPx,
+                          item.heightPx,
+                          true
+                        )
                       )}
-                      {isEditMode && btn.swipeable && !isJoystick && (
-                        <ArrowLeftRight
-                          aria-hidden="true"
-                          className="pointer-events-none absolute right-0.5 top-0.5 h-2.5 w-2.5 text-sky-300/80"
-                        />
-                      )}
-                      {isMacro && isEditMode && (
-                        <Zap
-                          aria-hidden="true"
-                          className="pointer-events-none absolute left-0.5 top-0.5 h-2.5 w-2.5 text-slate-300/85"
-                        />
-                      )}
-                    </div>
+                    </React.Fragment>
                   );
                 })}
 
@@ -1025,8 +1290,9 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
 
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <p>
-              Play Mode: click or slide across swipeable keys (1–9, WASD) without lifting to
-              trigger Swipe-to-Activate, or use your physical keyboard.
+              {isEditMode
+                ? 'Edit Mode: Drag any control to move, or tap a control to open PojavLauncher Control properties.'
+                : 'Play Mode: Tap controls, drag the Joystick for WASD, tap Drawers to expand/collapse, or slide across swipeable keys (1–9).'}
             </p>
             <span className="font-mono text-slate-300 shrink-0">
               Hotbar Slot: {activeHotbarSlot}
@@ -1042,22 +1308,29 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                 <div className="flex items-center gap-2">
                   <Edit3 className="h-4 w-4 text-emerald-400" />
                   <h2 className="font-display text-sm font-semibold text-slate-100">
-                    Button Inspector
+                    Quick Inspector
                   </h2>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={duplicateSelectedButton}
+                    onClick={() => setPropertiesButtonId(selectedButton.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 cursor-pointer"
+                  >
+                    <Sliders className="h-3.5 w-3.5" />
+                    Properties
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => duplicateButtonById(selectedButton.id)}
                     aria-label="Clone button"
                     className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#1A202C] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
                   >
                     <Copy className="h-3.5 w-3.5" />
-                    Clone
                   </button>
                   <button
                     type="button"
-                    onClick={deleteSelectedButton}
+                    onClick={() => deleteButtonById(selectedButton.id)}
                     aria-label="Delete button"
                     className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-red-400 cursor-pointer"
                   >
@@ -1069,19 +1342,21 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-label-input">
-                    Label
+                    Name
                   </label>
                   <input
                     id="btn-label-input"
                     type="text"
                     value={selectedButton.label}
-                    onChange={(e) => updateSelectedButton({ label: e.target.value })}
+                    onChange={(e) =>
+                      updateSelectedButton({ label: e.target.value, name: e.target.value })
+                    }
                     className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-key-select">
-                    Key / Mouse / Macro
+                    Key mapping
                   </label>
                   <select
                     id="btn-key-select"
@@ -1104,7 +1379,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   >
                     {KEY_CODE_CATALOG.map((k) => (
                       <option key={k.keyCodeName} value={k.keyCodeName}>
-                        {k.label} ({k.keyCodeName})
+                        {k.label}
                       </option>
                     ))}
                   </select>
@@ -1120,8 +1395,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   <input
                     type="range"
                     aria-label="Button width"
-                    min={28}
-                    max={140}
+                    min={20}
+                    max={180}
                     value={selectedButton.widthDp}
                     onChange={(e) => updateSelectedButton({ widthDp: Number(e.target.value) })}
                     className="w-full accent-emerald-500 cursor-pointer"
@@ -1135,8 +1410,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   <input
                     type="range"
                     aria-label="Button height"
-                    min={28}
-                    max={140}
+                    min={20}
+                    max={180}
                     value={selectedButton.heightDp}
                     onChange={(e) => updateSelectedButton({ heightDp: Number(e.target.value) })}
                     className="w-full accent-emerald-500 cursor-pointer"
@@ -1170,52 +1445,13 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                   <input
                     type="range"
                     aria-label="Background opacity"
-                    min={0.1}
-                    max={0.95}
+                    min={0}
+                    max={1}
                     step={0.05}
                     value={selectedButton.bgOpacity}
                     onChange={(e) => updateSelectedButton({ bgOpacity: Number(e.target.value) })}
                     className="w-full accent-emerald-500 cursor-pointer"
                   />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <div className="mb-1 flex justify-between text-xs text-slate-400">
-                    <span>Border Stroke</span>
-                    <span className="font-mono">{selectedButton.strokeWidthDp}dp</span>
-                  </div>
-                  <input
-                    type="range"
-                    aria-label="Border stroke width"
-                    min={0}
-                    max={5}
-                    step={0.5}
-                    value={selectedButton.strokeWidthDp}
-                    onChange={(e) =>
-                      updateSelectedButton({ strokeWidthDp: Number(e.target.value) })
-                    }
-                    className="w-full accent-emerald-500 cursor-pointer"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-slate-400" htmlFor="btn-trigger-select">
-                    Trigger Mode
-                  </label>
-                  <select
-                    id="btn-trigger-select"
-                    value={selectedButton.triggerMode}
-                    onChange={(e) =>
-                      updateSelectedButton({
-                        triggerMode: e.target.value === 'toggle' ? 'toggle' : 'momentary',
-                      })
-                    }
-                    className="w-full rounded-lg border border-white/10 bg-[#0B0E14] px-2.5 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
-                  >
-                    <option value="momentary">Hold / Momentary</option>
-                    <option value="toggle">Toggle Latch</option>
-                  </select>
                 </div>
               </div>
 
@@ -1236,26 +1472,6 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                       selectedButton.swipeable ? 'translate-x-5' : 'translate-x-1'
                     }`}
                   />
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between border-t border-white/6 pt-3">
-                <span className="text-xs text-slate-400">Texture Style</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateSelectedButton({
-                      cornerRadiusDp: selectedButton.actionType === 'joystick' ? 999 : 2,
-                      bgOpacity: 0.52,
-                      bgColorHex: '#22252A',
-                      strokeWidthDp: 1,
-                      strokeColorHex: selectedButton.actionType === 'joystick' ? '#64748B' : '#525866',
-                      textColorHex: '#F8FAFC',
-                    })
-                  }
-                  className="rounded-md border border-white/12 bg-[#1A202C] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
-                >
-                  Pojav Classic Texture
                 </button>
               </div>
 
@@ -1289,26 +1505,7 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap gap-1.5">
-                    {MACRO_TEMPLATES.map((tpl) => (
-                      <button
-                        key={tpl.label}
-                        type="button"
-                        onClick={() =>
-                          updateSelectedButton({
-                            label: tpl.label,
-                            name: `${tpl.name} Macro`,
-                            macroSteps: tpl.steps.map((s) => ({ ...s, id: `${s.id}_${Date.now()}` })),
-                          })
-                        }
-                        className="rounded-md border border-white/10 bg-[#0B0E14] px-2 py-1 text-[11px] text-slate-300 hover:border-purple-400/50 cursor-pointer"
-                      >
-                        {tpl.name}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
                     {(selectedButton.macroSteps ?? []).map((step, idx) => (
                       <div
                         key={step.id}
@@ -1385,7 +1582,6 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
                           }}
                           className="w-14 rounded border border-white/10 bg-[#131720] px-1.5 py-1 font-mono text-[11px] text-slate-200"
                         />
-                        <span className="text-[10px] text-slate-500">ms</span>
 
                         <button
                           type="button"
@@ -1423,8 +1619,8 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
 
               {eventLogs.length === 0 ? (
                 <div className="rounded-xl border border-white/6 bg-[#0B0E14] px-4 py-8 text-center text-xs text-slate-400">
-                  Press any virtual button or slide across the 1–9 hotbar to inspect dispatched
-                  KeyEvent and MotionEvent calls.
+                  Press any virtual button, expand the Combat drawer, or slide across the 1–9 hotbar
+                  to inspect dispatched KeyEvent and MotionEvent calls.
                 </div>
               ) : (
                 <div className="max-h-[360px] space-y-1.5 overflow-y-auto pr-1">
@@ -1456,6 +1652,52 @@ export const OverlayStudioView: React.FC<OverlayStudioViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Modals */}
+      {showProfilesModal && (
+        <ProfilesModal
+          profiles={profiles}
+          activeProfileId={activeProfile.id}
+          onSelectProfile={onSelectProfile}
+          onCreateProfile={onCreateProfile}
+          onDeleteProfile={onDeleteProfile}
+          onClose={() => setShowProfilesModal(false)}
+        />
+      )}
+
+      {showAddModal && (
+        <AddControlModal
+          onAddType={addControlByType}
+          onClose={() => setShowAddModal(false)}
+        />
+      )}
+
+      {showImportModal && (
+        <ImportJsonModal
+          onImport={onImportJsonText}
+          onClose={() => setShowImportModal(false)}
+        />
+      )}
+
+      {propertiesButton && (
+        <ControlPropertiesModal
+          button={propertiesButton}
+          canvasW={CANVAS_W}
+          canvasH={CANVAS_H}
+          onApply={(updated) => {
+            onUpdateProfile({
+              ...activeProfile,
+              buttons: activeProfile.buttons.map((b) =>
+                b.id === updated.id ? updated : b
+              ),
+            });
+            setPropertiesButtonId(null);
+          }}
+          onDuplicate={() => duplicateButtonById(propertiesButton.id)}
+          onDelete={() => deleteButtonById(propertiesButton.id)}
+          onClose={() => setPropertiesButtonId(null)}
+        />
+      )}
     </div>
   );
 };

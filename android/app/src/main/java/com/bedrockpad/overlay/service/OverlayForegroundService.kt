@@ -1,9 +1,12 @@
 package com.bedrockpad.overlay.service
 
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -28,8 +31,17 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
-import androidx.compose.animation.AnimatedVisibility
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,18 +51,15 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,32 +74,27 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -111,11 +115,19 @@ import com.bedrockpad.overlay.MainActivity
 import com.bedrockpad.overlay.data.ProfileRepository
 import com.bedrockpad.overlay.input.InputInjector
 import com.bedrockpad.overlay.model.ActionType
+import com.bedrockpad.overlay.model.ArgbColorUtil
 import com.bedrockpad.overlay.model.ControlButtonData
+import com.bedrockpad.overlay.model.ControlJsonSerializer
 import com.bedrockpad.overlay.model.ControlProfile
 import com.bedrockpad.overlay.model.GlobalSettings
 import com.bedrockpad.overlay.model.MacroStepAction
 import com.bedrockpad.overlay.model.TriggerMode
+import com.bedrockpad.overlay.ui.AddControlTypeOverlayDialog
+import com.bedrockpad.overlay.ui.ControlPropertiesOverlayDialog
+import com.bedrockpad.overlay.ui.ExportJsonOverlayDialog
+import com.bedrockpad.overlay.ui.ImportJsonOverlayDialog
+import com.bedrockpad.overlay.ui.PojavTopEditorToolbar
+import com.bedrockpad.overlay.ui.ProfilesManagerOverlayDialog
 import com.bedrockpad.overlay.ui.theme.BedrockPadTheme
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -128,6 +140,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -186,6 +199,12 @@ class OverlayForegroundService : LifecycleService() {
         val buttons: List<ControlButtonData>
     )
 
+    private data class PlayInteractiveControl(
+        val control: ControlButtonData,
+        val screenRect: RectF,
+        val isDrawerChild: Boolean = false
+    )
+
     private lateinit var overlayUiContext: Context
     private lateinit var windowManager: WindowManager
     private lateinit var repository: ProfileRepository
@@ -202,7 +221,14 @@ class OverlayForegroundService : LifecycleService() {
     private var editorOverlayWindow: AttachedComposeWindow? = null
     private var cursorPointerWindow: AttachedPlainWindow? = null
     private var cursorTrackpadWindow: AttachedComposeWindow? = null
-    private var menuChipWindow: AttachedComposeWindow? = null
+    private var ballWindow: AttachedComposeWindow? = null
+    private var ballMenuWindow: AttachedComposeWindow? = null
+
+    private var ballSnapAnimator: ValueAnimator? = null
+    private var isBallOnLeftEdge by mutableStateOf(false)
+    private var isBallPressed by mutableStateOf(false)
+    private var ballPosXPx = -1
+    private var ballPosYPx = -1
 
     private var profilesState by mutableStateOf<List<ControlProfile>>(emptyList())
     private var activeProfileState by mutableStateOf<ControlProfile?>(null)
@@ -214,18 +240,29 @@ class OverlayForegroundService : LifecycleService() {
     private var isVirtualCursorEnabled by mutableStateOf(false)
     private var selectedButtonId by mutableStateOf<String?>(null)
     private var menuExpanded by mutableStateOf(false)
+    private var menuClosing by mutableStateOf(false)
     private var virtualCursorPos by mutableStateOf(Offset(640f, 360f))
 
-    // Active multi-touch pressed state keyed by button ID - thread-safe ConcurrentHashMap to prevent Compose snapshot crashes
-    private val activePressedIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-    private val toggleLatchedIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-    private val activeMacroJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
-    private val joystickOffsets = java.util.concurrent.ConcurrentHashMap<String, Offset>()
-    private val joystickWasdStates = java.util.concurrent.ConcurrentHashMap<String, WasdDirectionState>()
+    // PojavLauncher Edit Mode Toolbar & Dialog states
+    private var isToolbarHidden by mutableStateOf(false)
+    private var showProfilesDialog by mutableStateOf(false)
+    private var showAddControlDialog by mutableStateOf(false)
+    private var showImportDialog by mutableStateOf(false)
+    private var showExportDialog by mutableStateOf(false)
+    private var editingPropertiesButtonId by mutableStateOf<String?>(null)
+
+    // Thread-safe runtime interaction maps
+    private val activePressedIds = ConcurrentHashMap<String, Boolean>()
+    private val toggleLatchedIds = ConcurrentHashMap<String, Boolean>()
+    private val activeMacroJobs = ConcurrentHashMap<String, Job>()
+    private val joystickOffsets = ConcurrentHashMap<String, Offset>()
+    private val joystickWasdStates = ConcurrentHashMap<String, WasdDirectionState>()
+    private val openDrawerIds = ConcurrentHashMap<String, Boolean>()
+
     private var lastPlayLayoutSignature: String? = null
     private var preferredActiveProfileId: String? = null
     private var saveProfileJob: Job? = null
-    private var pendingBringMenuToFront = false
+    private var pendingBringBallToFront = false
     private var displayManager: DisplayManager? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -270,7 +307,7 @@ class OverlayForegroundService : LifecycleService() {
         runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
         screenSizeState = currentScreenSize()
         virtualCursorPos = Offset(screenSizeState.first * 0.5f, screenSizeState.second * 0.5f)
-        attachMenuChipWindow()
+        attachBallWindow()
 
         serviceScope.launch {
             repository.settingsFlow.collectLatest { next ->
@@ -316,11 +353,10 @@ class OverlayForegroundService : LifecycleService() {
             return START_NOT_STICKY
         }
         screenSizeState = currentScreenSize()
-        if (menuChipWindow == null) {
-            attachMenuChipWindow()
+        if (ballWindow == null) {
+            attachBallWindow()
         }
         syncOverlayModeWindows()
-        // Re-check bounds shortly after launching a landscape game from portrait launcher
         mainHandler.postDelayed({ syncScreenDimensionsIfChanged() }, 350L)
         mainHandler.postDelayed({ syncScreenDimensionsIfChanged() }, 900L)
         return START_NOT_STICKY
@@ -341,12 +377,15 @@ class OverlayForegroundService : LifecycleService() {
                 virtualCursorPos.x.coerceIn(0f, updatedSize.first),
                 virtualCursorPos.y.coerceIn(0f, updatedSize.second)
             )
+            clampBallPositionToScreen()
+            syncBallMenuWindow()
             syncOverlayModeWindows()
         }
     }
 
     override fun onDestroy() {
         isServiceAlive = false
+        ballSnapAnimator?.cancel()
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         mainHandler.removeCallbacksAndMessages(null)
         saveProfileJob?.cancel()
@@ -414,14 +453,59 @@ class OverlayForegroundService : LifecycleService() {
         return max(1, pt.x).toFloat() to max(1, pt.y).toFloat()
     }
 
-    private fun attachMenuChipWindow() {
+    private fun ballEdgeMarginPx(): Int {
+        val density = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        return (10f * density).roundToInt()
+    }
+
+    private fun ballSizePx(): Int {
+        val density = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        return (54f * density).roundToInt()
+    }
+
+    private fun clampBallPositionToScreen() {
+        val win = ballWindow ?: return
+        val (screenW, screenH) = screenSizeState
+        val sizePx = ballSizePx()
+        val marginPx = ballEdgeMarginPx()
+        val maxX = max(marginPx, (screenW - sizePx - marginPx).roundToInt())
+        val maxY = max(marginPx, (screenH - sizePx - marginPx).roundToInt())
+        ballPosXPx = if (isBallOnLeftEdge) marginPx else maxX
+        ballPosYPx = (if (ballPosYPx < 0) ((screenH - sizePx) * 0.48f).roundToInt() else ballPosYPx)
+            .coerceIn(marginPx, maxY)
+        win.params.x = ballPosXPx
+        win.params.y = ballPosYPx
+        runCatching { windowManager.updateViewLayout(win.view, win.params) }
+    }
+
+    /**
+     * Fixed-size overlay window for the draggable Floating Ball.
+     * Never resizes its WindowManager buffer, eliminating SurfaceFlinger stutter/lag.
+     */
+    private fun attachBallWindow() {
         if (!isServiceAlive || !Settings.canDrawOverlays(this)) return
-        menuChipWindow?.let { detachComposeWindow(it) }
-        menuChipWindow = null
+        ballWindow?.let { detachComposeWindow(it) }
+        ballWindow = null
+
+        val (screenW, screenH) = screenSizeState
+        val sizePx = ballSizePx()
+        val marginPx = ballEdgeMarginPx()
+        val maxX = max(marginPx, (screenW - sizePx - marginPx).roundToInt())
+        val maxY = max(marginPx, (screenH - sizePx - marginPx).roundToInt())
+        if (ballPosXPx < 0) {
+            ballPosXPx = if (isBallOnLeftEdge) marginPx else maxX
+        } else {
+            ballPosXPx = ballPosXPx.coerceIn(marginPx, maxX)
+        }
+        if (ballPosYPx < 0) {
+            ballPosYPx = ((screenH - sizePx) * 0.48f).roundToInt().coerceIn(marginPx, maxY)
+        } else {
+            ballPosYPx = ballPosYPx.coerceIn(marginPx, maxY)
+        }
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            sizePx,
+            sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -429,9 +513,207 @@ class OverlayForegroundService : LifecycleService() {
                 WindowManager.LayoutParams.FLAG_SPLIT_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            x = 8
-            y = 0
+            gravity = Gravity.TOP or Gravity.START
+            x = ballPosXPx
+            y = ballPosYPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+
+        val owner = OverlayViewTreeOwner().apply { attachAndResume() }
+        val composeView = ComposeView(overlayUiContext).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setContent {
+                BedrockPadTheme {
+                    FloatingBallIcon()
+                }
+            }
+        }
+
+        val touchSlop = ViewConfiguration.get(overlayUiContext).scaledTouchSlop.toFloat()
+        val container = object : FrameLayout(overlayUiContext) {
+            private var downRawX = 0f
+            private var downRawY = 0f
+            private var startWinX = 0
+            private var startWinY = 0
+            private var dragging = false
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = true
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                if (!isServiceAlive) return false
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        ballSnapAnimator?.cancel()
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        startWinX = params.x
+                        startWinY = params.y
+                        dragging = false
+                        isBallPressed = true
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        if (!dragging && hypot(dx, dy) > touchSlop) {
+                            dragging = true
+                            if (menuExpanded) {
+                                closeFloatingMenu()
+                            }
+                        }
+                        if (dragging) {
+                            val (w, h) = screenSizeState
+                            val bMargin = ballEdgeMarginPx()
+                            val bSize = ballSizePx()
+                            val nextX = (startWinX + dx).roundToInt()
+                                .coerceIn(bMargin, max(bMargin, (w - bSize - bMargin).roundToInt()))
+                            val nextY = (startWinY + dy).roundToInt()
+                                .coerceIn(bMargin, max(bMargin, (h - bSize - bMargin).roundToInt()))
+                            ballPosXPx = nextX
+                            ballPosYPx = nextY
+                            params.x = nextX
+                            params.y = nextY
+                            runCatching { windowManager.updateViewLayout(this, params) }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        isBallPressed = false
+                        if (dragging) {
+                            snapBallToNearestEdge(this, params)
+                        } else if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                            onFloatingBallTapped()
+                        }
+                        return true
+                    }
+                }
+                return super.onTouchEvent(ev)
+            }
+        }
+        container.addView(
+            composeView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val added = runCatching { windowManager.addView(container, params) }.isSuccess
+        if (added) {
+            ballWindow = AttachedComposeWindow(container, owner, params)
+        } else {
+            owner.destroy()
+        }
+    }
+
+    private fun snapBallToNearestEdge(view: View, params: WindowManager.LayoutParams) {
+        val (screenW, _) = screenSizeState
+        val sizePx = ballSizePx()
+        val marginPx = ballEdgeMarginPx()
+        val rightEdgeX = max(marginPx, (screenW - sizePx - marginPx).roundToInt())
+        val centerX = params.x + sizePx / 2f
+        val snapLeft = centerX < screenW * 0.5f
+        isBallOnLeftEdge = snapLeft
+        val targetX = if (snapLeft) marginPx else rightEdgeX
+
+        ballSnapAnimator?.cancel()
+        ballSnapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { anim ->
+                if (!isServiceAlive) return@addUpdateListener
+                val value = anim.animatedValue as Int
+                ballPosXPx = value
+                params.x = value
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+            start()
+        }
+    }
+
+    private fun onFloatingBallTapped() {
+        if (isEditMode) {
+            saveAndExitEditMode()
+        } else {
+            if (menuExpanded) {
+                closeFloatingMenu()
+            } else {
+                openFloatingMenu()
+            }
+        }
+    }
+
+    private fun openFloatingMenu() {
+        if (isEditMode || !isServiceAlive) return
+        menuClosing = false
+        menuExpanded = true
+        syncBallMenuWindow()
+    }
+
+    private fun closeFloatingMenu() {
+        if (!menuExpanded) {
+            detachBallMenuWindow()
+            return
+        }
+        menuClosing = true
+        menuExpanded = false
+    }
+
+    /**
+     * Separate fixed-size window for the Floating Ball dropdown menu.
+     * Animated smoothly via GPU graphicsLayer scale/alpha/translationX inside a non-resizing surface.
+     */
+    private fun syncBallMenuWindow() {
+        if (!isServiceAlive || isEditMode || (!menuExpanded && !menuClosing)) {
+            detachBallMenuWindow()
+            return
+        }
+
+        val density = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
+        val (screenW, screenH) = screenSizeState
+        val menuW = (244f * density).roundToInt()
+        val menuH = min((336f * density).roundToInt(), max(220, (screenH - 24f * density).roundToInt()))
+        val sizePx = ballSizePx()
+        val gapPx = (8f * density).roundToInt()
+
+        val rawX = if (isBallOnLeftEdge) {
+            ballPosXPx + sizePx + gapPx
+        } else {
+            ballPosXPx - menuW - gapPx
+        }
+        val clampedX = rawX.coerceIn(8, max(8, (screenW - menuW - 8).roundToInt()))
+        val rawY = (ballPosYPx + sizePx / 2f - menuH / 2f).roundToInt()
+        val clampedY = rawY.coerceIn(8, max(8, (screenH - menuH - 8).roundToInt()))
+
+        val existing = ballMenuWindow
+        if (existing != null) {
+            existing.params.x = clampedX
+            existing.params.y = clampedY
+            existing.params.width = menuW
+            existing.params.height = menuH
+            runCatching { windowManager.updateViewLayout(existing.view, existing.params) }
+            return
+        }
+
+        val params = WindowManager.LayoutParams(
+            menuW,
+            menuH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = clampedX
+            y = clampedY
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -446,40 +728,455 @@ class OverlayForegroundService : LifecycleService() {
             setViewTreeViewModelStoreOwner(owner)
             setContent {
                 BedrockPadTheme {
-                    FloatingControlMenu()
+                    FloatingBallMenuPanel()
                 }
             }
         }
-        val added = runCatching { windowManager.addView(menuView, params) }.isSuccess
-        if (added) {
-            menuChipWindow = AttachedComposeWindow(menuView, owner, params)
+
+        if (runCatching { windowManager.addView(menuView, params) }.isSuccess) {
+            ballMenuWindow = AttachedComposeWindow(menuView, owner, params)
         } else {
             owner.destroy()
         }
     }
 
-    private fun addNewButtonToActiveProfile() {
+    private fun detachBallMenuWindow() {
+        menuClosing = false
+        ballMenuWindow?.let { detachComposeWindow(it) }
+        ballMenuWindow = null
+    }
+
+    @Composable
+    private fun FloatingBallIcon() {
+        val scale by animateFloatAsState(
+            targetValue = when {
+                isBallPressed -> 0.90f
+                menuExpanded || isEditMode -> 1.04f
+                else -> 1f
+            },
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioMediumBouncy,
+                stiffness = Spring.StiffnessMedium
+            ),
+            label = "ballScale"
+        )
+        val fillColor by animateColorAsState(
+            targetValue = if (isEditMode) ComposeColor(0xFF22C55E) else ComposeColor(0xEE1E2430),
+            animationSpec = tween(180),
+            label = "ballColor"
+        )
+        val borderColor by animateColorAsState(
+            targetValue = if (isEditMode) ComposeColor.White else ComposeColor(0x9938BDF8),
+            animationSpec = tween(180),
+            label = "ballBorder"
+        )
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(3.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = fillColor,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .border(width = if (isEditMode) 2.dp else 1.5.dp, color = borderColor, shape = CircleShape)
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = if (isEditMode) Icons.Default.Check else Icons.Default.Edit,
+                        contentDescription = if (isEditMode) "Save & Exit Edit Mode" else "Control Ball",
+                        tint = ComposeColor.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun FloatingBallMenuPanel() {
+        val progress by animateFloatAsState(
+            targetValue = if (menuExpanded && !isEditMode) 1f else 0f,
+            animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+            label = "ballMenuAnim"
+        )
+
+        LaunchedEffect(menuExpanded, progress) {
+            if (!menuExpanded && progress <= 0.02f) {
+                detachBallMenuWindow()
+            }
+        }
+
+        val slideDir = if (isBallOnLeftEdge) -1f else 1f
+        val density = LocalDensity.current
+        val shiftPx = with(density) { 18.dp.toPx() }
+
+        Box(
+            contentAlignment = if (isBallOnLeftEdge) Alignment.CenterStart else Alignment.CenterEnd,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Surface(
+                color = ComposeColor(0xF5131720),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 330.dp)
+                    .graphicsLayer {
+                        alpha = progress
+                        val sc = 0.90f + 0.10f * progress
+                        scaleX = sc
+                        scaleY = sc
+                        translationX = (1f - progress) * slideDir * shiftPx
+                    }
+                    .border(1.dp, ComposeColor(0x3DFFFFFF), RoundedCornerShape(12.dp))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                enterEditMode()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = null,
+                            tint = ComposeColor(0xFF38BDF8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Edit Controls (Pojav Editor)",
+                            color = ComposeColor.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                enterEditMode(openAdd = true)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = null,
+                            tint = ComposeColor(0xFF22C55E),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Add Control...",
+                            color = ComposeColor.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val nextSwipe = !settingsState.swipeableEnabled
+                                releaseAllActiveKeys()
+                                serviceScope.launch {
+                                    repository.saveSettings(settingsState.copy(swipeableEnabled = nextSwipe))
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.SwapHoriz,
+                                contentDescription = null,
+                                tint = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFF94A3B8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Swipeable Controls",
+                                color = ComposeColor.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Text(
+                            text = if (settingsState.swipeableEnabled) "ON" else "OFF",
+                            color = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFFF87171),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                isVirtualCursorEnabled = !isVirtualCursorEnabled
+                                syncVirtualCursorWindows()
+                                invalidatePlayClusterViews()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Mouse,
+                                contentDescription = null,
+                                tint = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Virtual Mouse",
+                                color = ComposeColor.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Text(
+                            text = if (isVirtualCursorEnabled) "ON" else "OFF",
+                            color = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                closeFloatingMenu()
+                                releaseAllActiveKeys()
+                                isHudVisible = !isHudVisible
+                                syncOverlayModeWindows()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            if (isHudVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                            contentDescription = null,
+                            tint = ComposeColor.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isHudVisible) "Hide Overlay HUD" else "Show Overlay HUD",
+                            color = ComposeColor.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+
+                    if (settingsState.selectedApps.isNotEmpty()) {
+                        Text(
+                            text = "Switch App",
+                            color = ComposeColor(0xFF94A3B8),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
+                        )
+                        settingsState.selectedApps.forEach { app ->
+                            val isCurrent = app.packageName == settingsState.activeAppPackage
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        closeFloatingMenu()
+                                        releaseAllActiveKeys()
+                                        serviceScope.launch {
+                                            repository.saveSettings(settingsState.copy(activeAppPackage = app.packageName))
+                                        }
+                                        launchTargetAppFromService(app.packageName)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = app.label,
+                                    color = if (isCurrent) ComposeColor(0xFF38BDF8) else ComposeColor.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = "Launch",
+                                    tint = ComposeColor(0xFF22C55E),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { stopSelf() }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = null,
+                            tint = ComposeColor(0xFFF87171),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Stop Overlay",
+                            color = ComposeColor(0xFFF87171),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enterEditMode(openAdd: Boolean = false) {
+        menuExpanded = false
+        detachBallMenuWindow()
+        releaseAllActiveKeys()
+        isToolbarHidden = false
+        showProfilesDialog = false
+        showImportDialog = false
+        showExportDialog = false
+        editingPropertiesButtonId = null
+        showAddControlDialog = openAdd
+        isEditMode = true
+        syncOverlayModeWindows()
+    }
+
+    private fun addControlToActiveProfile(type: ActionType) {
         val current = activeProfileState ?: return
         val newId = UUID.randomUUID().toString()
-        val newBtn = ControlButtonData(
-            id = newId,
-            name = "Button ${current.buttons.size + 1}",
-            label = "K${(current.buttons.size % 9) + 1}",
-            keyCode = KeyEvent.KEYCODE_SPACE,
-            xFraction = 0.44f,
-            yFraction = 0.40f,
-            widthDp = 64f,
-            heightDp = 64f,
-            cornerRadiusDp = 4f,
-            bgOpacity = 0.55f,
-            swipeable = true
-        )
-        val updated = current.copy(buttons = current.buttons + newBtn)
+        val count = current.buttons.size + 1
+        val created = when (type) {
+            ActionType.JOYSTICK -> ControlButtonData(
+                id = newId,
+                name = "Joystick $count",
+                label = "STICK",
+                actionType = ActionType.JOYSTICK,
+                keyCode = 0,
+                xFraction = 0.14f,
+                yFraction = 0.48f,
+                xExpression = "0.1400 * \${screen_width}",
+                yExpression = "0.4800 * \${screen_height}",
+                widthDp = 124f,
+                heightDp = 124f,
+                cornerRadiusDp = 999f,
+                bgOpacity = 0.45f,
+                bgColorHex = "#4D000000",
+                strokeColorHex = "#FFFFFFFF"
+            )
+            ActionType.DRAWER -> ControlButtonData(
+                id = newId,
+                name = "Drawer $count",
+                label = "Drawer",
+                actionType = ActionType.DRAWER,
+                keyCode = 0,
+                xFraction = 0.78f,
+                yFraction = 0.22f,
+                xExpression = "0.7800 * \${screen_width}",
+                yExpression = "0.2200 * \${screen_height}",
+                widthDp = 66f,
+                heightDp = 42f,
+                cornerRadiusDp = 2f,
+                bgOpacity = 0.52f,
+                bgColorHex = "#4D000000",
+                strokeColorHex = "#FFFFFFFF",
+                drawerOrientation = "VERTICAL",
+                drawerButtons = listOf(
+                    ControlButtonData(
+                        id = "${newId}_c1",
+                        name = "PRI",
+                        label = "PRI",
+                        actionType = ActionType.MOUSE_BUTTON,
+                        mouseButton = MotionEvent.BUTTON_PRIMARY,
+                        keyCode = 0,
+                        xFraction = 0f,
+                        yFraction = 0f,
+                        widthDp = 66f,
+                        heightDp = 42f,
+                        bgOpacity = 0.55f,
+                        bgColorHex = "#4D000000",
+                        strokeColorHex = "#FFFFFFFF",
+                        swipeable = true
+                    ),
+                    ControlButtonData(
+                        id = "${newId}_c2",
+                        name = "SEC",
+                        label = "SEC",
+                        actionType = ActionType.MOUSE_BUTTON,
+                        mouseButton = MotionEvent.BUTTON_SECONDARY,
+                        keyCode = 0,
+                        xFraction = 0f,
+                        yFraction = 0f,
+                        widthDp = 66f,
+                        heightDp = 42f,
+                        bgOpacity = 0.55f,
+                        bgColorHex = "#4D000000",
+                        strokeColorHex = "#FFFFFFFF",
+                        swipeable = true
+                    )
+                )
+            )
+            else -> ControlButtonData(
+                id = newId,
+                name = "Button $count",
+                label = "K${(count % 9) + 1}",
+                actionType = ActionType.KEY,
+                keyCode = KeyEvent.KEYCODE_SPACE,
+                xFraction = 0.44f,
+                yFraction = 0.40f,
+                xExpression = "0.4400 * \${screen_width}",
+                yExpression = "0.4000 * \${screen_height}",
+                widthDp = 60f,
+                heightDp = 52f,
+                cornerRadiusDp = 2f,
+                bgOpacity = 0.52f,
+                bgColorHex = "#4D000000",
+                strokeColorHex = "#FFFFFFFF",
+                swipeable = true
+            )
+        }
+        val updated = current.copy(buttons = current.buttons + created)
         activeProfileState = updated
         selectedButtonId = newId
-        isEditMode = true
+        editingPropertiesButtonId = newId
         scheduleProfileSave(updated)
-        syncOverlayModeWindows()
     }
 
     private fun saveAndExitEditMode() {
@@ -487,18 +1184,28 @@ class OverlayForegroundService : LifecycleService() {
             scheduleProfileSave(profile)
         }
         isEditMode = false
+        isToolbarHidden = false
         selectedButtonId = null
+        editingPropertiesButtonId = null
+        showProfilesDialog = false
+        showAddControlDialog = false
+        showImportDialog = false
+        showExportDialog = false
         menuExpanded = false
+        detachBallMenuWindow()
         syncOverlayModeWindows()
     }
 
-    private fun scheduleBringMenuToFront() {
-        if (pendingBringMenuToFront || !isServiceAlive) return
-        pendingBringMenuToFront = true
+    private fun scheduleBringBallToFront() {
+        if (pendingBringBallToFront || !isServiceAlive) return
+        pendingBringBallToFront = true
         mainHandler.post {
-            pendingBringMenuToFront = false
+            pendingBringBallToFront = false
             if (isServiceAlive && Settings.canDrawOverlays(this)) {
-                attachMenuChipWindow()
+                attachBallWindow()
+                if (menuExpanded && !isEditMode) {
+                    syncBallMenuWindow()
+                }
             }
         }
     }
@@ -510,9 +1217,10 @@ class OverlayForegroundService : LifecycleService() {
         if (isEditMode) {
             detachPlayClusterWindows()
             detachVirtualCursorWindows()
+            detachBallMenuWindow()
             if (editorOverlayWindow == null && profile != null) {
                 attachEditorOverlayWindow()
-                scheduleBringMenuToFront()
+                scheduleBringBallToFront()
             }
             return
         }
@@ -529,6 +1237,19 @@ class OverlayForegroundService : LifecycleService() {
         syncVirtualCursorWindows()
     }
 
+    private fun updateEditorModalFocusability(hasOpenModal: Boolean) {
+        val entry = editorOverlayWindow ?: return
+        val nextFlags = if (hasOpenModal) {
+            (entry.params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv())
+        } else {
+            (entry.params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        }
+        if (entry.params.flags != nextFlags) {
+            entry.params.flags = nextFlags
+            runCatching { windowManager.updateViewLayout(entry.view, entry.params) }
+        }
+    }
+
     private fun attachEditorOverlayWindow() {
         detachEditorOverlayWindow()
         val params = WindowManager.LayoutParams(
@@ -540,6 +1261,7 @@ class OverlayForegroundService : LifecycleService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -566,20 +1288,83 @@ class OverlayForegroundService : LifecycleService() {
         }
     }
 
+    private fun resolveDrawerSubButtonRects(
+        drawer: ControlButtonData,
+        screenW: Float,
+        screenH: Float,
+        densityScale: Float
+    ): List<Pair<ControlButtonData, RectF>> {
+        if (drawer.actionType != ActionType.DRAWER || drawer.drawerButtons.isEmpty()) return emptyList()
+        val headerLeft = drawer.xFraction * screenW
+        val headerTop = drawer.yFraction * screenH
+        val headerW = drawer.widthDp * densityScale
+        val headerH = drawer.heightDp * densityScale
+        val gapPx = 4f * densityScale
+        val ori = drawer.drawerOrientation.uppercase()
+
+        val result = mutableListOf<Pair<ControlButtonData, RectF>>()
+        val isHorizontal = ori == "HORIZONTAL" || ori == "LEFT" || ori == "RIGHT"
+
+        if (isHorizontal) {
+            val totalChildrenW = drawer.drawerButtons.sumOf {
+                (it.widthDp * densityScale + gapPx).toDouble()
+            }.toFloat()
+            val expandLeft = when (ori) {
+                "LEFT" -> true
+                "RIGHT" -> false
+                else -> (headerLeft + headerW + totalChildrenW > screenW)
+            }
+            var cursorX = if (expandLeft) headerLeft - gapPx else headerLeft + headerW + gapPx
+            drawer.drawerButtons.forEach { child ->
+                val cw = child.widthDp * densityScale
+                val ch = child.heightDp * densityScale
+                val left = if (expandLeft) cursorX - cw else cursorX
+                val clampedLeft = left.coerceIn(0f, max(0f, screenW - cw))
+                val clampedTop = headerTop.coerceIn(0f, max(0f, screenH - ch))
+                result.add(child to RectF(clampedLeft, clampedTop, clampedLeft + cw, clampedTop + ch))
+                cursorX = if (expandLeft) clampedLeft - gapPx else clampedLeft + cw + gapPx
+            }
+        } else {
+            val totalChildrenH = drawer.drawerButtons.sumOf {
+                (it.heightDp * densityScale + gapPx).toDouble()
+            }.toFloat()
+            val expandUp = when (ori) {
+                "UP" -> true
+                "DOWN" -> false
+                else -> (headerTop + headerH + totalChildrenH > screenH)
+            }
+            var cursorY = if (expandUp) headerTop - gapPx else headerTop + headerH + gapPx
+            drawer.drawerButtons.forEach { child ->
+                val cw = child.widthDp * densityScale
+                val ch = child.heightDp * densityScale
+                val top = if (expandUp) cursorY - ch else cursorY
+                val clampedLeft = headerLeft.coerceIn(0f, max(0f, screenW - cw))
+                val clampedTop = top.coerceIn(0f, max(0f, screenH - ch))
+                result.add(child to RectF(clampedLeft, clampedTop, clampedLeft + cw, clampedTop + ch))
+                cursorY = if (expandUp) clampedTop - gapPx else clampedTop + ch + gapPx
+            }
+        }
+        return result
+    }
+
     private fun rebuildPlayClusterWindows(profile: ControlProfile) {
         val (screenW, screenH) = screenSizeState
         val densityScale = overlayUiContext.resources.displayMetrics.density.coerceAtLeast(1f)
         val swipeMaster = settingsState.swipeableEnabled
+        val openDrawersKey = openDrawerIds.entries.filter { it.value }.map { it.key }.sorted().joinToString(",")
         val signature = buildString {
             append(profile.id).append('|')
             append(screenW.roundToInt()).append('x').append(screenH.roundToInt()).append('|')
-            append(swipeMaster).append('|')
+            append(swipeMaster).append('|').append(openDrawersKey).append('|')
             profile.buttons.forEach {
                 append(it.id).append(':')
+                append(it.label).append(',')
                 append(it.xFraction).append(',').append(it.yFraction).append(',')
                 append(it.widthDp).append(',').append(it.heightDp).append(',')
-                append(it.swipeable).append(',')
-                append(it.actionType).append(';')
+                append(it.bgColorHex).append(',').append(it.strokeColorHex).append(',')
+                append(it.bgOpacity).append(',').append(it.cornerRadiusDp).append(',')
+                append(it.swipeable).append(',').append(it.actionType).append(',')
+                append(it.drawerOrientation).append(',').append(it.drawerButtons.size).append(';')
             }
         }
         if (signature == lastPlayLayoutSignature && playClusterWindows.isNotEmpty()) {
@@ -597,9 +1382,10 @@ class OverlayForegroundService : LifecycleService() {
         )
 
         var overlapsSideMenuBall = false
-        val ballZoneLeft = screenW - 76f * densityScale
-        val ballZoneTop = (screenH * 0.5f) - 48f * densityScale
-        val ballZoneBottom = (screenH * 0.5f) + 48f * densityScale
+        val ballZoneLeft = ballPosXPx - 16f
+        val ballZoneRight = ballPosXPx + ballSizePx() + 16f
+        val ballZoneTop = ballPosYPx - 16f
+        val ballZoneBottom = ballPosYPx + ballSizePx() + 16f
 
         clusters.forEach { cluster ->
             val rawLeft = if (cluster.leftPx.isFinite()) cluster.leftPx else 0f
@@ -614,7 +1400,9 @@ class OverlayForegroundService : LifecycleService() {
             val widthPx = max(1, (rawRight - leftPx).roundToInt())
             val heightPx = max(1, (rawBottom - topPx).roundToInt())
 
-            if (leftPx + widthPx >= ballZoneLeft && topPx <= ballZoneBottom && topPx + heightPx >= ballZoneTop) {
+            if (leftPx + widthPx >= ballZoneLeft && leftPx <= ballZoneRight &&
+                topPx <= ballZoneBottom && topPx + heightPx >= ballZoneTop
+            ) {
                 overlapsSideMenuBall = true
             }
 
@@ -652,8 +1440,8 @@ class OverlayForegroundService : LifecycleService() {
                 playClusterWindows.add(AttachedPlainWindow(clusterView, params))
             }
         }
-        if (menuChipWindow == null || overlapsSideMenuBall) {
-            scheduleBringMenuToFront()
+        if (ballWindow == null || overlapsSideMenuBall) {
+            scheduleBringBallToFront()
         }
     }
 
@@ -815,8 +1603,9 @@ class OverlayForegroundService : LifecycleService() {
         detachPlayClusterWindows()
         detachEditorOverlayWindow()
         detachVirtualCursorWindows()
-        menuChipWindow?.let { detachComposeWindow(it) }
-        menuChipWindow = null
+        detachBallMenuWindow()
+        ballWindow?.let { detachComposeWindow(it) }
+        ballWindow = null
     }
 
     private fun computeTouchClusters(
@@ -841,16 +1630,28 @@ class OverlayForegroundService : LifecycleService() {
         val boxes = buttons.map { btn ->
             val xFrac = if (btn.xFraction.isFinite()) btn.xFraction.coerceIn(0f, 0.98f) else 0.5f
             val yFrac = if (btn.yFraction.isFinite()) btn.yFraction.coerceIn(0f, 0.98f) else 0.5f
-            val wDp = if (btn.widthDp.isFinite()) btn.widthDp.coerceIn(24f, 220f) else 58f
-            val hDp = if (btn.heightDp.isFinite()) btn.heightDp.coerceIn(24f, 220f) else 56f
-            val left = xFrac * screenW
-            val top = yFrac * screenH
+            val wDp = if (btn.widthDp.isFinite()) btn.widthDp.coerceIn(20f, 280f) else 58f
+            val hDp = if (btn.heightDp.isFinite()) btn.heightDp.coerceIn(20f, 280f) else 56f
+            var left = xFrac * screenW
+            var top = yFrac * screenH
+            var right = left + wDp * densityScale
+            var bottom = top + hDp * densityScale
+
+            if (btn.actionType == ActionType.DRAWER && openDrawerIds[btn.id] == true) {
+                resolveDrawerSubButtonRects(btn, screenW, screenH, densityScale).forEach { (_, r) ->
+                    left = min(left, r.left)
+                    top = min(top, r.top)
+                    right = max(right, r.right)
+                    bottom = max(bottom, r.bottom)
+                }
+            }
+
             RectBox(
                 btn = btn,
                 left = left,
                 top = top,
-                right = left + wDp * densityScale,
-                bottom = top + hDp * densityScale
+                right = right,
+                bottom = bottom
             )
         }
 
@@ -861,6 +1662,7 @@ class OverlayForegroundService : LifecycleService() {
         fun canSwipeMerge(a: RectBox, b: RectBox): Boolean {
             if (!globalSwipeableEnabled) return false
             if (a.btn.actionType == ActionType.JOYSTICK || b.btn.actionType == ActionType.JOYSTICK) return false
+            if (a.btn.actionType == ActionType.DRAWER || b.btn.actionType == ActionType.DRAWER) return false
             if (!a.btn.swipeable && !b.btn.swipeable) return false
             val sameGroup = !a.btn.swipeGroup.isNullOrBlank() && a.btn.swipeGroup == b.btn.swipeGroup
             val margin = if (sameGroup) gapPx * 1.8f else gapPx
@@ -920,286 +1722,20 @@ class OverlayForegroundService : LifecycleService() {
     }
 
     @Composable
-    private fun FloatingControlMenu() {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.End
-        ) {
-            AnimatedVisibility(visible = menuExpanded && !isEditMode) {
-                Surface(
-                    color = ComposeColor(0xF0131720),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .widthIn(min = 210.dp, max = 260.dp)
-                        .heightIn(max = 310.dp)
-                        .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(12.dp))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    menuExpanded = false
-                                    releaseAllActiveKeys()
-                                    isEditMode = true
-                                    syncOverlayModeWindows()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Edit,
-                                contentDescription = null,
-                                tint = ComposeColor(0xFF38BDF8),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Edit Controls (Move/Resize)",
-                                color = ComposeColor.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    menuExpanded = false
-                                    releaseAllActiveKeys()
-                                    addNewButtonToActiveProfile()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Add,
-                                contentDescription = null,
-                                tint = ComposeColor(0xFF22C55E),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Add New Button",
-                                color = ComposeColor.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-
-                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    val nextSwipe = !settingsState.swipeableEnabled
-                                    releaseAllActiveKeys()
-                                    serviceScope.launch {
-                                        repository.saveSettings(settingsState.copy(swipeableEnabled = nextSwipe))
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Default.SwapHoriz,
-                                    contentDescription = null,
-                                    tint = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFF94A3B8),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "Swipeable Controls",
-                                    color = ComposeColor.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            Text(
-                                text = if (settingsState.swipeableEnabled) "ON" else "OFF",
-                                color = if (settingsState.swipeableEnabled) ComposeColor(0xFF22C55E) else ComposeColor(0xFFF87171),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    isVirtualCursorEnabled = !isVirtualCursorEnabled
-                                    syncVirtualCursorWindows()
-                                    invalidatePlayClusterViews()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Default.Mouse,
-                                    contentDescription = null,
-                                    tint = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "Virtual Mouse",
-                                    color = ComposeColor.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            Text(
-                                text = if (isVirtualCursorEnabled) "ON" else "OFF",
-                                color = if (isVirtualCursorEnabled) ComposeColor(0xFF38BDF8) else ComposeColor(0xFF94A3B8),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    menuExpanded = false
-                                    releaseAllActiveKeys()
-                                    isHudVisible = !isHudVisible
-                                    syncOverlayModeWindows()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                if (isHudVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                contentDescription = null,
-                                tint = ComposeColor.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (isHudVisible) "Hide Overlay HUD" else "Show Overlay HUD",
-                                color = ComposeColor.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-
-                        HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
-
-                        if (settingsState.selectedApps.isNotEmpty()) {
-                            Text(
-                                text = "Switch App",
-                                color = ComposeColor(0xFF94A3B8),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp)
-                            )
-                            settingsState.selectedApps.forEach { app ->
-                                val isCurrent = app.packageName == settingsState.activeAppPackage
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            menuExpanded = false
-                                            releaseAllActiveKeys()
-                                            serviceScope.launch {
-                                                repository.saveSettings(settingsState.copy(activeAppPackage = app.packageName))
-                                            }
-                                            launchTargetAppFromService(app.packageName)
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = app.label,
-                                        color = if (isCurrent) ComposeColor(0xFF38BDF8) else ComposeColor.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
-                                    )
-                                    Icon(
-                                        Icons.Default.PlayArrow,
-                                        contentDescription = "Launch",
-                                        tint = ComposeColor(0xFF22C55E),
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                            HorizontalDivider(color = ComposeColor(0x22FFFFFF), modifier = Modifier.padding(vertical = 4.dp))
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { stopSelf() }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Close,
-                                contentDescription = null,
-                                tint = ComposeColor(0xFFF87171),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Stop Overlay",
-                                color = ComposeColor(0xFFF87171),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Floating Ball on the Side
-            Surface(
-                shape = CircleShape,
-                color = if (isEditMode) ComposeColor(0xFF22C55E) else ComposeColor(0xEE1E2430),
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .size(48.dp)
-                    .border(
-                        width = if (isEditMode) 2.dp else 1.5.dp,
-                        color = if (isEditMode) ComposeColor.White else ComposeColor(0x8838BDF8),
-                        shape = CircleShape
-                    )
-                    .clickable {
-                        if (isEditMode) {
-                            saveAndExitEditMode()
-                        } else {
-                            menuExpanded = !menuExpanded
-                        }
-                    }
-            ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    Icon(
-                        imageVector = if (isEditMode) Icons.Default.Check else Icons.Default.Edit,
-                        contentDescription = if (isEditMode) "Save Changes & Return" else "Floating Control Ball",
-                        tint = ComposeColor.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-        }
-    }
-
-    @Composable
     private fun EditModeOverlaySurface() {
         val profile = activeProfileState ?: return
         val density = LocalDensity.current
         val (screenW, screenH) = screenSizeState
+
+        val hasOpenModalDialog = showProfilesDialog ||
+            showAddControlDialog ||
+            showImportDialog ||
+            showExportDialog ||
+            editingPropertiesButtonId != null
+
+        LaunchedEffect(hasOpenModalDialog) {
+            updateEditorModalFocusability(hasOpenModalDialog)
+        }
 
         Box(
             modifier = Modifier
@@ -1222,55 +1758,13 @@ class OverlayForegroundService : LifecycleService() {
                 }
             }
 
-            // Top Action Bar in Edit Mode
-            Surface(
-                color = ComposeColor(0xEE131720),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
-                    .border(1.dp, ComposeColor(0x38FFFFFF), RoundedCornerShape(12.dp))
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "Edit Mode: Move · Resize · Add Buttons",
-                        color = ComposeColor.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Button(
-                        onClick = { addNewButtonToActiveProfile() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF334155)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Add Button", fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = { saveAndExitEditMode() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF22C55E)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Save & Return", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-
+            // Draggable controls canvas
             profile.buttons.forEach { btn ->
                 val wPx = with(density) { btn.widthDp.dp.toPx() }
                 val hPx = with(density) { btn.heightDp.dp.toPx() }
                 val xPx = btn.xFraction * screenW
                 val yPx = btn.yFraction * screenH
-                val isSelected = selectedButtonId == btn.id
+                val isSelected = selectedButtonId == btn.id || editingPropertiesButtonId == btn.id
 
                 RenderButtonTile(
                     btn = btn,
@@ -1279,7 +1773,12 @@ class OverlayForegroundService : LifecycleService() {
                     modifier = Modifier
                         .offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
                         .pointerInput(btn.id) {
-                            detectTapGestures(onTap = { selectedButtonId = btn.id })
+                            detectTapGestures(
+                                onTap = {
+                                    selectedButtonId = btn.id
+                                    editingPropertiesButtonId = btn.id
+                                }
+                            )
                         }
                         .pointerInput(btn.id, settingsState.gridSnapEnabled, settingsState.gridSizeDp, screenW, screenH) {
                             detectDragGestures(
@@ -1301,10 +1800,14 @@ class OverlayForegroundService : LifecycleService() {
 
                                     val safeW = max(1f, screenW)
                                     val safeH = max(1f, screenH)
+                                    val nextXFrac = (snappedX / safeW).coerceIn(0f, 0.98f)
+                                    val nextYFrac = (snappedY / safeH).coerceIn(0f, 0.98f)
                                     updateButtonInActiveProfile(btn.id) {
                                         it.copy(
-                                            xFraction = snappedX / safeW,
-                                            yFraction = snappedY / safeH
+                                            xFraction = nextXFrac,
+                                            yFraction = nextYFrac,
+                                            xExpression = "${"%.4f".format(nextXFrac)} * \${screen_width}",
+                                            yExpression = "${"%.4f".format(nextYFrac)} * \${screen_height}"
                                         )
                                     }
                                 }
@@ -1313,18 +1816,166 @@ class OverlayForegroundService : LifecycleService() {
                 )
             }
 
-            val selected = profile.buttons.find { it.id == selectedButtonId }
-            if (selected != null) {
-                EditInspectorCard(
-                    button = selected,
-                    onUpdate = { updated -> updateButtonInActiveProfile(selected.id) { updated } },
-                    onDismiss = { selectedButtonId = null },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 16.dp)
+            // PojavLauncher Top Control Editor Toolbar (or compact Show Toolbar pill)
+            PojavTopEditorToolbar(
+                profiles = profilesState.ifEmpty { listOf(profile) },
+                activeProfile = profile,
+                isToolbarHidden = isToolbarHidden,
+                onToggleHideToolbar = { isToolbarHidden = !isToolbarHidden },
+                onSelectProfile = { profileId ->
+                    preferredActiveProfileId = profileId
+                    profilesState.find { it.id == profileId }?.let { activeProfileState = it }
+                    selectedButtonId = null
+                    editingPropertiesButtonId = null
+                    serviceScope.launch { repository.setActiveProfileId(profileId) }
+                },
+                onOpenProfilesDialog = { showProfilesDialog = true },
+                onOpenAddDialog = { showAddControlDialog = true },
+                onSaveProfile = {
+                    activeProfileState?.let { scheduleProfileSave(it) }
+                    Toast.makeText(applicationContext, "Saved \"${profile.name}\"", Toast.LENGTH_SHORT).show()
+                },
+                onOpenImportDialog = { showImportDialog = true },
+                onOpenExportDialog = { showExportDialog = true },
+                onCloseEditMode = { saveAndExitEditMode() },
+                modifier = Modifier.align(if (isToolbarHidden) Alignment.TopEnd else Alignment.TopCenter)
+            )
+
+            // Modal Dialogs inside Overlay Surface
+            if (showProfilesDialog) {
+                ProfilesManagerOverlayDialog(
+                    profiles = profilesState.ifEmpty { listOf(profile) },
+                    activeProfileId = profile.id,
+                    onSelectProfile = { profileId ->
+                        preferredActiveProfileId = profileId
+                        profilesState.find { it.id == profileId }?.let { activeProfileState = it }
+                        serviceScope.launch { repository.setActiveProfileId(profileId) }
+                    },
+                    onCreateProfile = { newName ->
+                        serviceScope.launch {
+                            val created = repository.createProfile(newName)
+                            preferredActiveProfileId = created.id
+                            activeProfileState = created
+                        }
+                    },
+                    onDeleteProfile = { delId ->
+                        serviceScope.launch { repository.deleteProfile(delId) }
+                    },
+                    onDismiss = { showProfilesDialog = false }
+                )
+            }
+
+            if (showAddControlDialog) {
+                AddControlTypeOverlayDialog(
+                    onAddButton = {
+                        showAddControlDialog = false
+                        addControlToActiveProfile(ActionType.KEY)
+                    },
+                    onAddJoystick = {
+                        showAddControlDialog = false
+                        addControlToActiveProfile(ActionType.JOYSTICK)
+                    },
+                    onAddDrawer = {
+                        showAddControlDialog = false
+                        addControlToActiveProfile(ActionType.DRAWER)
+                    },
+                    onDismiss = { showAddControlDialog = false }
+                )
+            }
+
+            if (showImportDialog) {
+                ImportJsonOverlayDialog(
+                    clipboardTextProvider = { readClipboardText() },
+                    onImportRawJson = { raw ->
+                        runCatching {
+                            val parsed = ControlJsonSerializer.importProfile(raw)
+                            preferredActiveProfileId = parsed.id
+                            serviceScope.launch {
+                                repository.importProfileJson(raw)
+                            }
+                            Toast.makeText(applicationContext, "Imported ${parsed.name}", Toast.LENGTH_SHORT).show()
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onOpenSystemFilePicker = { launchMainActivityJsonAction(MainActivity.ACTION_IMPORT_JSON) },
+                    onDismiss = { showImportDialog = false }
+                )
+            }
+
+            if (showExportDialog) {
+                val exportedPayload = ControlJsonSerializer.exportProfile(profile, settingsState)
+                ExportJsonOverlayDialog(
+                    exportedJson = exportedPayload,
+                    onCopyToClipboard = { payload ->
+                        copyTextToClipboard("Pojav Control Layout", payload)
+                        Toast.makeText(applicationContext, "JSON copied to clipboard", Toast.LENGTH_SHORT).show()
+                    },
+                    onSaveToFile = {
+                        launchMainActivityJsonAction(
+                            action = MainActivity.ACTION_EXPORT_JSON,
+                            exportPayload = exportedPayload,
+                            exportFileName = "${profile.name.lowercase().replace(" ", "_")}.json"
+                        )
+                    },
+                    onDismiss = { showExportDialog = false }
+                )
+            }
+
+            val editingBtn = editingPropertiesButtonId?.let { id -> profile.buttons.find { it.id == id } }
+            if (editingBtn != null) {
+                ControlPropertiesOverlayDialog(
+                    button = editingBtn,
+                    screenW = screenW,
+                    screenH = screenH,
+                    onApply = { updatedBtn ->
+                        updateButtonInActiveProfile(editingBtn.id) { updatedBtn }
+                        editingPropertiesButtonId = null
+                    },
+                    onClone = { sourceBtn ->
+                        cloneButtonInActiveProfile(sourceBtn)
+                        editingPropertiesButtonId = null
+                    },
+                    onDelete = { deleteId ->
+                        deleteButtonInActiveProfile(deleteId)
+                        editingPropertiesButtonId = null
+                    },
+                    onDismiss = { editingPropertiesButtonId = null }
                 )
             }
         }
+    }
+
+    private fun readClipboardText(): String? {
+        return runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+        }.getOrNull()
+    }
+
+    private fun copyTextToClipboard(label: String, text: String) {
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        }
+    }
+
+    private fun launchMainActivityJsonAction(
+        action: String,
+        exportPayload: String? = null,
+        exportFileName: String? = null
+    ) {
+        saveAndExitEditMode()
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(MainActivity.EXTRA_OVERLAY_ACTION, action)
+            if (exportPayload != null) {
+                putExtra(MainActivity.EXTRA_EXPORT_JSON_PAYLOAD, exportPayload)
+            }
+            if (exportFileName != null) {
+                putExtra(MainActivity.EXTRA_EXPORT_FILE_NAME, exportFileName)
+            }
+        }
+        runCatching { startActivity(intent) }
     }
 
     @Composable
@@ -1334,11 +1985,10 @@ class OverlayForegroundService : LifecycleService() {
         isSelected: Boolean,
         modifier: Modifier = Modifier
     ) {
-        val parsedBg = runCatching { ComposeColor(Color.parseColor(btn.bgColorHex)) }
-            .getOrDefault(ComposeColor(0xFF22252A))
-        val parsedStroke = runCatching { ComposeColor(Color.parseColor(btn.strokeColorHex)) }
-            .getOrDefault(ComposeColor(0xFF525866))
+        val bgInt = ArgbColorUtil.parseHexColor(btn.bgColorHex, 0x4D000000, btn.bgOpacity)
+        val strokeInt = ArgbColorUtil.parseHexColor(btn.strokeColorHex, 0xFFFFFFFF.toInt())
         val isJoystick = btn.actionType == ActionType.JOYSTICK
+        val isDrawer = btn.actionType == ActionType.DRAWER
         val shape = if (isJoystick) CircleShape else RoundedCornerShape(btn.cornerRadiusDp.dp)
 
         Box(
@@ -1348,11 +1998,11 @@ class OverlayForegroundService : LifecycleService() {
                 .clip(shape)
                 .background(
                     if (isPressed && !isJoystick) ComposeColor.White.copy(alpha = 0.28f)
-                    else parsedBg.copy(alpha = btn.bgOpacity)
+                    else ComposeColor(bgInt)
                 )
                 .border(
                     width = if (isSelected) 2.dp else btn.strokeWidthDp.dp,
-                    color = if (isSelected) ComposeColor(0xFF38BDF8) else parsedStroke.copy(alpha = 0.55f),
+                    color = if (isSelected) ComposeColor(0xFF38BDF8) else ComposeColor(strokeInt),
                     shape = shape
                 )
         ) {
@@ -1372,16 +2022,20 @@ class OverlayForegroundService : LifecycleService() {
                         .background(ComposeColor(0xE0D1D5DB))
                 )
             } else {
-                val displayLabel = if (btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true)) {
-                    if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
-                } else {
-                    btn.label
+                val displayLabel = when {
+                    btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true) ->
+                        if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
+                    isDrawer -> "${btn.label} (${btn.drawerButtons.size})"
+                    else -> btn.label
                 }
                 Text(
                     text = displayLabel,
                     color = ComposeColor.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 4.dp)
                 )
             }
         }
@@ -1389,7 +2043,8 @@ class OverlayForegroundService : LifecycleService() {
 
     /**
      * Lightweight native Canvas + multi-touch View for Play Mode clusters.
-     * Avoids spawning multiple ComposeView Recomposer trees inside WindowManager overlays.
+     * Supports regular buttons, Swipe-to-Activate, analog WASD Joysticks,
+     * TOUCH_POINT targets, and collapsible PojavLauncher Drawers.
      */
     private inner class ClusterCanvasTouchView(
         context: Context,
@@ -1403,6 +2058,20 @@ class OverlayForegroundService : LifecycleService() {
 
         private val pointerMap = SparseArray<PointerTrack>()
         private val rectTmp = RectF()
+        private val interactiveItems: List<PlayInteractiveControl> = buildList {
+            for (btn in clusterButtons) {
+                val left = btn.xFraction * screenW
+                val top = btn.yFraction * screenH
+                val right = left + btn.widthDp * densityScale
+                val bottom = top + btn.heightDp * densityScale
+                add(PlayInteractiveControl(btn, RectF(left, top, right, bottom), isDrawerChild = false))
+                if (btn.actionType == ActionType.DRAWER && openDrawerIds[btn.id] == true) {
+                    resolveDrawerSubButtonRects(btn, screenW, screenH, densityScale).forEach { (child, rect) ->
+                        add(PlayInteractiveControl(child, rect, isDrawerChild = true))
+                    }
+                }
+            }
+        }
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -1413,7 +2082,7 @@ class OverlayForegroundService : LifecycleService() {
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textAlign = Paint.Align.CENTER
-            textSize = 12f * densityScale
+            textSize = 11.5f * densityScale
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1421,62 +2090,69 @@ class OverlayForegroundService : LifecycleService() {
             color = 0xE0D1D5DB.toInt()
         }
 
-        private fun applyAlpha(rgbColor: Int, alphaFrac: Float): Int {
-            val alpha = (alphaFrac.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
-            return (rgbColor and 0x00FFFFFF) or (alpha shl 24)
+        private fun drawControlItem(canvas: AndroidCanvas, item: PlayInteractiveControl) {
+            val btn = item.control
+            val r = item.screenRect
+            rectTmp.set(
+                r.left - clusterLeftPx,
+                r.top - clusterTopPx,
+                r.right - clusterLeftPx,
+                r.bottom - clusterTopPx
+            )
+            val widthPx = rectTmp.width()
+            val heightPx = rectTmp.height()
+
+            val isJoystick = btn.actionType == ActionType.JOYSTICK
+            val isDrawer = btn.actionType == ActionType.DRAWER
+            val isDrawerOpen = isDrawer && openDrawerIds[btn.id] == true
+            val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true || isDrawerOpen
+
+            val bgInt = ArgbColorUtil.parseHexColor(btn.bgColorHex, 0x4D000000, btn.bgOpacity)
+            val strokeInt = ArgbColorUtil.parseHexColor(btn.strokeColorHex, 0xFFFFFFFF.toInt())
+
+            fillPaint.color = if (isPressed && !isJoystick) {
+                0x48FFFFFF
+            } else {
+                bgInt
+            }
+            strokePaint.color = strokeInt
+            strokePaint.strokeWidth = max(1f, btn.strokeWidthDp * densityScale)
+
+            if (isJoystick) {
+                val cx = rectTmp.centerX()
+                val cy = rectTmp.centerY()
+                val radius = (min(widthPx, heightPx) / 2f).coerceAtLeast(8f)
+                canvas.drawCircle(cx, cy, radius, fillPaint)
+                canvas.drawCircle(cx, cy, radius, strokePaint)
+
+                val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
+                val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
+                val kx = if (knobOffset.x.isFinite()) knobOffset.x else 0f
+                val ky = if (knobOffset.y.isFinite()) knobOffset.y else 0f
+                canvas.drawCircle(cx + kx, cy + ky, knobRadius, knobPaint)
+            } else {
+                val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
+                canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
+                if (btn.strokeWidthDp > 0f) {
+                    canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, strokePaint)
+                }
+                val displayLabel = when {
+                    btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true) ->
+                        if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
+                    isDrawer -> if (isDrawerOpen) "${btn.label} ▲" else "${btn.label} ▼"
+                    else -> btn.label
+                }
+                val fontMetrics = textPaint.fontMetrics
+                val textY = rectTmp.centerY() - (fontMetrics.ascent + fontMetrics.descent) / 2f
+                canvas.drawText(displayLabel, rectTmp.centerX(), textY, textPaint)
+            }
         }
 
         override fun onDraw(canvas: AndroidCanvas) {
             super.onDraw(canvas)
             runCatching {
-                for (btn in clusterButtons) {
-                    val left = btn.xFraction * screenW - clusterLeftPx
-                    val top = btn.yFraction * screenH - clusterTopPx
-                    val widthPx = btn.widthDp * densityScale
-                    val heightPx = btn.heightDp * densityScale
-                    rectTmp.set(left, top, left + widthPx, top + heightPx)
-
-                    val isJoystick = btn.actionType == ActionType.JOYSTICK
-                    val isPressed = activePressedIds[btn.id] == true || toggleLatchedIds[btn.id] == true
-                    val baseRgb = runCatching { Color.parseColor(btn.bgColorHex) }.getOrDefault(0xFF22252A.toInt())
-                    val strokeRgb = runCatching { Color.parseColor(btn.strokeColorHex) }.getOrDefault(0xFF525866.toInt())
-
-                    fillPaint.color = if (isPressed && !isJoystick) {
-                        0x48FFFFFF
-                    } else {
-                        applyAlpha(baseRgb, btn.bgOpacity)
-                    }
-
-                    strokePaint.color = applyAlpha(strokeRgb, 0.55f)
-                    strokePaint.strokeWidth = max(1f, btn.strokeWidthDp * densityScale)
-
-                    if (isJoystick) {
-                        val cx = rectTmp.centerX()
-                        val cy = rectTmp.centerY()
-                        val radius = (min(widthPx, heightPx) / 2f).coerceAtLeast(8f)
-                        canvas.drawCircle(cx, cy, radius, fillPaint)
-                        canvas.drawCircle(cx, cy, radius, strokePaint)
-
-                        val knobOffset = joystickOffsets[btn.id] ?: Offset.Zero
-                        val knobRadius = (min(widthPx, heightPx) * 0.18f).coerceAtLeast(8f)
-                        val kx = if (knobOffset.x.isFinite()) knobOffset.x else 0f
-                        val ky = if (knobOffset.y.isFinite()) knobOffset.y else 0f
-                        canvas.drawCircle(cx + kx, cy + ky, knobRadius, knobPaint)
-                    } else {
-                        val cornerPx = (btn.cornerRadiusDp * densityScale).coerceAtMost(min(widthPx, heightPx) / 2f)
-                        canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, fillPaint)
-                        if (btn.strokeWidthDp > 0f) {
-                            canvas.drawRoundRect(rectTmp, cornerPx, cornerPx, strokePaint)
-                        }
-                        val displayLabel = if (btn.actionType == ActionType.SPECIAL_CURSOR && btn.label.equals("Mouse", ignoreCase = true)) {
-                            if (isVirtualCursorEnabled) "Mouse ON" else "Mouse OFF"
-                        } else {
-                            btn.label
-                        }
-                        val fontMetrics = textPaint.fontMetrics
-                        val textY = rectTmp.centerY() - (fontMetrics.ascent + fontMetrics.descent) / 2f
-                        canvas.drawText(displayLabel, rectTmp.centerX(), textY, textPaint)
-                    }
+                for (item in interactiveItems) {
+                    drawControlItem(canvas, item)
                 }
             }
         }
@@ -1509,8 +2185,19 @@ class OverlayForegroundService : LifecycleService() {
                         if (!rawX.isFinite() || !rawY.isFinite()) return false
                         val globalX = clusterLeftPx + rawX
                         val globalY = clusterTopPx + rawY
-                        val hit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
-                        if (hit != null) {
+                        val hitItem = hitTestInteractiveItem(interactiveItems, globalX, globalY)
+                        if (hitItem != null) {
+                            val hit = hitItem.control
+                            if (hit.actionType == ActionType.DRAWER) {
+                                val nextOpen = !(openDrawerIds[hit.id] == true)
+                                if (nextOpen) openDrawerIds[hit.id] = true else openDrawerIds.remove(hit.id)
+                                mainHandler.post {
+                                    if (isServiceAlive) {
+                                        activeProfileState?.let { rebuildPlayClusterWindows(it) }
+                                    }
+                                }
+                                return true
+                            }
                             val isStick = hit.actionType == ActionType.JOYSTICK
                             pointerMap.put(
                                 pointerId,
@@ -1544,25 +2231,23 @@ class OverlayForegroundService : LifecycleService() {
                             val globalX = clusterLeftPx + rawX
                             val globalY = clusterTopPx + rawY
                             val currentBtn = track.activeButtonId?.let { id ->
-                                clusterButtons.find { it.id == id }
+                                interactiveItems.find { it.control.id == id }?.control
                             }
                             if (track.isJoystick && currentBtn != null) {
                                 updateJoystickMotion(currentBtn, globalX, globalY, screenW, screenH, densityScale)
                                 changed = true
                                 continue
                             }
-                            if (!swipeMaster) {
-                                // Swipeable disabled globally: stay latched cleanly to the initial button
-                                continue
-                            }
+                            if (!swipeMaster) continue
                             val dist = hypot(globalX - track.startX, globalY - track.startY)
                             if (dist >= swipeThresholdPx) {
                                 track.hasSwiped = true
                             }
                             if (!track.hasSwiped) continue
 
-                            val nextHit = hitTestButton(clusterButtons, globalX, globalY, screenW, screenH, densityScale)
-                            if (nextHit == null) {
+                            val nextHitItem = hitTestInteractiveItem(interactiveItems, globalX, globalY)
+                            val nextHit = nextHitItem?.control
+                            if (nextHit == null || nextHit.actionType == ActionType.DRAWER) {
                                 if (currentBtn != null && (currentBtn.swipeable || track.swipeChainActive)) {
                                     if (currentBtn.triggerMode == TriggerMode.MOMENTARY) {
                                         triggerButtonUp(currentBtn)
@@ -1612,7 +2297,7 @@ class OverlayForegroundService : LifecycleService() {
 
         private fun releaseTrack(track: PointerTrack) {
             val activeBtn = track.activeButtonId?.let { id ->
-                clusterButtons.find { it.id == id }
+                interactiveItems.find { it.control.id == id }?.control
             }
             if (track.isJoystick && activeBtn != null) {
                 releaseJoystick(activeBtn.id)
@@ -1630,6 +2315,20 @@ class OverlayForegroundService : LifecycleService() {
         val isJoystick: Boolean = false,
         val swipeChainActive: Boolean = false
     )
+
+    private fun hitTestInteractiveItem(
+        items: List<PlayInteractiveControl>,
+        x: Float,
+        y: Float
+    ): PlayInteractiveControl? {
+        for (i in items.indices.reversed()) {
+            val item = items[i]
+            if (item.screenRect.contains(x, y)) {
+                return item
+            }
+        }
+        return null
+    }
 
     private fun updateJoystickMotion(
         btn: ControlButtonData,
@@ -1682,27 +2381,6 @@ class OverlayForegroundService : LifecycleService() {
         joystickWasdStates.remove(buttonId)
     }
 
-    private fun hitTestButton(
-        buttons: List<ControlButtonData>,
-        x: Float,
-        y: Float,
-        screenW: Float,
-        screenH: Float,
-        densityScale: Float
-    ): ControlButtonData? {
-        for (i in buttons.indices.reversed()) {
-            val btn = buttons[i]
-            val left = btn.xFraction * screenW
-            val top = btn.yFraction * screenH
-            val right = left + btn.widthDp * densityScale
-            val bottom = top + btn.heightDp * densityScale
-            if (RectF(left, top, right, bottom).contains(x, y)) {
-                return btn
-            }
-        }
-        return null
-    }
-
     private fun triggerButtonDown(btn: ControlButtonData) {
         if (btn.actionType == ActionType.SPECIAL_CURSOR) {
             isVirtualCursorEnabled = !isVirtualCursorEnabled
@@ -1732,16 +2410,36 @@ class OverlayForegroundService : LifecycleService() {
 
     private fun dispatchButtonInput(btn: ControlButtonData, isDown: Boolean) {
         runCatching {
+            val (screenW, screenH) = screenSizeState
+            val hasCustomTap = (btn.tapXFraction != 0.5f || btn.tapYFraction != 0.5f)
+            val fallbackTapX = if (hasCustomTap) btn.tapXFraction * screenW else -1f
+            val fallbackTapY = if (hasCustomTap) btn.tapYFraction * screenH else -1f
+
             when (btn.actionType) {
-                ActionType.KEY -> injector.dispatchKey(btn.keyCode, isDown, settingsState.preferShizuku)
+                ActionType.KEY -> injector.dispatchKey(
+                    keyCode = btn.keyCode,
+                    isDown = isDown,
+                    preferShizuku = settingsState.preferShizuku,
+                    fallbackTapX = fallbackTapX,
+                    fallbackTapY = fallbackTapY
+                )
                 ActionType.MOUSE_BUTTON -> {
-                    val targetX = if (isVirtualCursorEnabled) virtualCursorPos.x else screenSizeState.first * 0.5f
-                    val targetY = if (isVirtualCursorEnabled) virtualCursorPos.y else screenSizeState.second * 0.5f
+                    val targetX = if (isVirtualCursorEnabled) virtualCursorPos.x else screenW * 0.5f
+                    val targetY = if (isVirtualCursorEnabled) virtualCursorPos.y else screenH * 0.5f
                     injector.dispatchMouseButton(
                         button = btn.mouseButton,
                         isDown = isDown,
                         screenX = targetX,
                         screenY = targetY,
+                        preferShizuku = settingsState.preferShizuku
+                    )
+                }
+                ActionType.TOUCH_POINT -> {
+                    injector.dispatchTouchPoint(
+                        id = btn.id,
+                        isDown = isDown,
+                        screenX = btn.tapXFraction * screenW,
+                        screenY = btn.tapYFraction * screenH,
                         preferShizuku = settingsState.preferShizuku
                     )
                 }
@@ -1752,7 +2450,7 @@ class OverlayForegroundService : LifecycleService() {
                         activeMacroJobs.remove(btn.id)?.cancel()
                     }
                 }
-                ActionType.JOYSTICK, ActionType.SPECIAL_CURSOR, ActionType.SPECIAL_MENU -> Unit
+                ActionType.JOYSTICK, ActionType.DRAWER, ActionType.SPECIAL_CURSOR, ActionType.SPECIAL_MENU -> Unit
             }
         }
     }
@@ -1804,12 +2502,13 @@ class OverlayForegroundService : LifecycleService() {
         activeMacroJobs.values.forEach { it.cancel() }
         activeMacroJobs.clear()
         val buttons = activeProfileState?.buttons.orEmpty()
+        val flatControls = buttons + buttons.flatMap { it.drawerButtons }
         activePressedIds.keys.toList().forEach { id ->
-            buttons.find { it.id == id }?.let { dispatchButtonInput(it, isDown = false) }
+            flatControls.find { it.id == id }?.let { dispatchButtonInput(it, isDown = false) }
         }
         activePressedIds.clear()
         toggleLatchedIds.keys.toList().forEach { id ->
-            buttons.find { it.id == id }?.let { dispatchButtonInput(it, isDown = false) }
+            flatControls.find { it.id == id }?.let { dispatchButtonInput(it, isDown = false) }
         }
         toggleLatchedIds.clear()
         joystickWasdStates.keys.toList().forEach { id -> releaseJoystick(id) }
@@ -1830,6 +2529,16 @@ class OverlayForegroundService : LifecycleService() {
         scheduleProfileSave(updated)
     }
 
+    private fun deleteButtonInActiveProfile(buttonId: String) {
+        val current = activeProfileState ?: return
+        val updated = current.copy(buttons = current.buttons.filterNot { it.id == buttonId })
+        activeProfileState = updated
+        if (selectedButtonId == buttonId) {
+            selectedButtonId = updated.buttons.firstOrNull()?.id
+        }
+        scheduleProfileSave(updated)
+    }
+
     private fun updateButtonInActiveProfile(
         buttonId: String,
         transform: (ControlButtonData) -> ControlButtonData
@@ -1847,112 +2556,6 @@ class OverlayForegroundService : LifecycleService() {
         saveProfileJob = serviceScope.launch {
             delay(200L)
             repository.updateProfile(updated)
-        }
-    }
-
-    @Composable
-    private fun EditInspectorCard(
-        button: ControlButtonData,
-        onUpdate: (ControlButtonData) -> Unit,
-        onDismiss: () -> Unit,
-        modifier: Modifier = Modifier
-    ) {
-        var width by remember(button.id) { mutableFloatStateOf(button.widthDp) }
-        var height by remember(button.id) { mutableFloatStateOf(button.heightDp) }
-        var corner by remember(button.id) { mutableFloatStateOf(button.cornerRadiusDp) }
-        var opacity by remember(button.id) { mutableFloatStateOf(button.bgOpacity) }
-
-        Surface(
-            color = ComposeColor(0xEE111827),
-            shape = RoundedCornerShape(16.dp),
-            modifier = modifier
-                .widthIn(max = 420.dp)
-                .fillMaxWidth(0.92f)
-                .border(1.dp, ComposeColor(0x33FFFFFF), RoundedCornerShape(16.dp))
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Editing: ${button.label} (${button.name})",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = ComposeColor.White,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { cloneButtonInActiveProfile(button) },
-                            colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF334155))
-                        ) {
-                            Text("Clone")
-                        }
-                        Button(
-                            onClick = onDismiss,
-                            colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF22C55E))
-                        ) {
-                            Text("Done")
-                        }
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text("Width: ${width.roundToInt()}dp", color = ComposeColor.LightGray, fontSize = 12.sp)
-                Slider(
-                    value = width,
-                    onValueChange = {
-                        width = it
-                        onUpdate(button.copy(widthDp = it))
-                    },
-                    valueRange = 32f..140f
-                )
-                Text("Height: ${height.roundToInt()}dp", color = ComposeColor.LightGray, fontSize = 12.sp)
-                Slider(
-                    value = height,
-                    onValueChange = {
-                        height = it
-                        onUpdate(button.copy(heightDp = it))
-                    },
-                    valueRange = 32f..140f
-                )
-                Text(
-                    "Corner Radius: ${corner.roundToInt()}dp · Opacity: ${(opacity * 100).roundToInt()}%",
-                    color = ComposeColor.LightGray,
-                    fontSize = 12.sp
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Slider(
-                        value = corner,
-                        onValueChange = {
-                            corner = it
-                            onUpdate(button.copy(cornerRadiusDp = it))
-                        },
-                        valueRange = 0f..32f,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Slider(
-                        value = opacity,
-                        onValueChange = {
-                            opacity = it
-                            onUpdate(button.copy(bgOpacity = it))
-                        },
-                        valueRange = 0.1f..0.95f,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Swipeable Slide-to-Activate", color = ComposeColor.White, fontSize = 12.sp)
-                    Switch(
-                        checked = button.swipeable,
-                        onCheckedChange = { onUpdate(button.copy(swipeable = it)) }
-                    )
-                }
-            }
         }
     }
 

@@ -9,12 +9,14 @@ import {
   exportProfileToJson,
   hitTestButton,
   importProfileFromJson,
+  resolveDrawerChildrenRects,
   resolveJoystickWasd,
   resolveSwipeTransition,
   snapToGrid,
 } from './layoutEngine';
 import {
   evaluateDynamicExpression,
+  hexArgbToCssRgba,
   packArgbInt,
   POJAV_SPECIAL,
   unpackArgbInt,
@@ -33,30 +35,56 @@ test('clampButtonPosition keeps buttons inside landscape canvas and snaps to gri
   assert.ok(result.yFraction * 450 <= 390);
 });
 
-test('hitTestButton detects topmost matching virtual button', () => {
-  const pvp = PRESET_PROFILES[0];
-  const slot1 = pvp.buttons.find((b) => b.id === 'hotbar_1')!;
-  const canvasW = 900;
-  const canvasH = 480;
+test('hitTestButton detects topmost matching virtual button and open drawer children', () => {
+  const def = PRESET_PROFILES[0];
+  const slot1 = def.buttons.find((b) => b.id === 'hotbar_1')!;
+  const canvasW = 920;
+  const canvasH = 518;
   const hit = hitTestButton(
-    pvp.buttons,
+    def.buttons,
     slot1.xFraction * canvasW + 10,
     slot1.yFraction * canvasH + 10,
     canvasW,
     canvasH
   );
   assert.equal(hit?.id, 'hotbar_1');
+
+  const drawer = def.buttons.find((b) => b.id === 'pv_combat_drawer')!;
+  const childRects = resolveDrawerChildrenRects(drawer, canvasW, canvasH);
+  assert.equal(childRects.length, 3);
+
+  // Collapsed drawer: tapping child position returns null
+  const missCollapsed = hitTestButton(
+    def.buttons,
+    childRects[0].leftPx + 10,
+    childRects[0].topPx + 10,
+    canvasW,
+    canvasH,
+    {}
+  );
+  assert.equal(missCollapsed, null);
+
+  // Expanded drawer: tapping child position returns drawer sub-button
+  const hitExpanded = hitTestButton(
+    def.buttons,
+    childRects[0].leftPx + 10,
+    childRects[0].topPx + 10,
+    canvasW,
+    canvasH,
+    { [drawer.id]: true }
+  );
+  assert.equal(hitExpanded?.id, childRects[0].child.id);
 });
 
 test('resolveSwipeTransition switches hotbar keys seamlessly across gaps once swipe threshold is crossed', () => {
-  const pvp = PRESET_PROFILES[0];
-  const slot1 = pvp.buttons.find((b) => b.id === 'hotbar_1')!;
-  const slot2 = pvp.buttons.find((b) => b.id === 'hotbar_2')!;
+  const def = PRESET_PROFILES[0];
+  const slot1 = def.buttons.find((b) => b.id === 'hotbar_1')!;
+  const slot2 = def.buttons.find((b) => b.id === 'hotbar_2')!;
   const canvasW = 920;
   const canvasH = 518;
 
   const below = resolveSwipeTransition(
-    pvp.buttons,
+    def.buttons,
     'hotbar_1',
     slot2.xFraction * canvasW + 12,
     slot2.yFraction * canvasH + 12,
@@ -69,9 +97,8 @@ test('resolveSwipeTransition switches hotbar keys seamlessly across gaps once sw
   assert.equal(below.pressedButton, null);
   assert.equal(below.nextActiveButtonId, 'hotbar_1');
 
-  // Slide into the 4px gap between hotbar_1 and hotbar_2: releases hotbar_1 cleanly
   const inGap = resolveSwipeTransition(
-    pvp.buttons,
+    def.buttons,
     'hotbar_1',
     slot1.xFraction * canvasW + slot1.widthDp + 2,
     slot1.yFraction * canvasH + 12,
@@ -85,9 +112,8 @@ test('resolveSwipeTransition switches hotbar keys seamlessly across gaps once sw
   assert.equal(inGap.pressedButton, null);
   assert.equal(inGap.nextActiveButtonId, null);
 
-  // Slide out of the gap onto hotbar_2: presses hotbar_2 seamlessly
   const crossed = resolveSwipeTransition(
-    pvp.buttons,
+    def.buttons,
     inGap.nextActiveButtonId,
     slot2.xFraction * canvasW + 12,
     slot2.yFraction * canvasH + 12,
@@ -122,14 +148,14 @@ test('computeVirtualCursorDelta applies camera sensitivity and X/Y multipliers w
 });
 
 test('cloneButtonInList duplicates button properties, macro steps, and offsets inside viewport', () => {
-  const pvp = PRESET_PROFILES[0];
-  const { buttons, cloned } = cloneButtonInList(pvp.buttons, 'pvp_crit_macro', 920, 518, () => 'cloned_crit');
+  const def = PRESET_PROFILES[0];
+  const { buttons, cloned } = cloneButtonInList(def.buttons, 'pvp_crit_macro', 920, 518, () => 'cloned_crit');
   assert.ok(cloned);
   assert.equal(cloned.id, 'cloned_crit');
   assert.equal(cloned.actionType, 'macro');
   assert.equal(cloned.macroSteps?.length, 2);
-  assert.equal(buttons.length, pvp.buttons.length + 1);
-  assert.ok(cloned.xFraction !== pvp.buttons.find((b) => b.id === 'pvp_crit_macro')?.xFraction);
+  assert.equal(buttons.length, def.buttons.length + 1);
+  assert.ok(cloned.xFraction !== def.buttons.find((b) => b.id === 'pvp_crit_macro')?.xFraction);
 });
 
 test('buildMacroExecutionTimeline schedules key and mouse down/up events with delays', () => {
@@ -160,7 +186,7 @@ test('resolveJoystickWasd clamps knob radius and maps analog diagonals to WASD k
   assert.ok(Math.hypot(northEast.knobX, northEast.knobY) <= 40.001);
 });
 
-test('exportProfileToJson outputs original PojavLauncher v8 schema and round-trips cleanly', () => {
+test('exportProfileToJson outputs original PojavLauncher v8 schema with drawers and round-trips cleanly', () => {
   const source = PRESET_PROFILES[0];
   const json = exportProfileToJson(source, { ...DEFAULT_SETTINGS, cameraSensitivity: 2.5 });
   const raw = JSON.parse(json);
@@ -169,6 +195,8 @@ test('exportProfileToJson outputs original PojavLauncher v8 schema and round-tri
   assert.equal(raw.scaledAt, 100);
   assert.ok(Array.isArray(raw.mControlDataList));
   assert.ok(Array.isArray(raw.mDrawerDataList));
+  assert.equal(raw.mDrawerDataList.length, 1);
+  assert.equal(raw.mDrawerDataList[0].buttonProperties.length, 3);
   assert.ok(Array.isArray(raw.mJoystickDataList));
   assert.equal(raw.mJoystickDataList.length, 1);
 
@@ -181,6 +209,9 @@ test('exportProfileToJson outputs original PojavLauncher v8 schema and round-tri
   assert.equal(imported.profile.id, 'imported_id');
   assert.equal(imported.profile.name, source.name);
   assert.equal(imported.profile.buttons.length, source.buttons.length);
+  const drawerBtn = imported.profile.buttons.find((b) => b.actionType === 'drawer');
+  assert.ok(drawerBtn);
+  assert.equal(drawerBtn.drawerButtons?.length, 3);
   const macroBtn = imported.profile.buttons.find((b) => b.id === 'pvp_crit_macro');
   assert.equal(macroBtn?.actionType, 'macro');
   assert.equal(macroBtn?.macroSteps?.length, 2);
@@ -242,13 +273,18 @@ test('importProfileFromJson parses external original PojavLauncher JSON with dyn
     ],
     mDrawerDataList: [
       {
-        properties: { name: 'Drawer' },
+        orientation: 'VERTICAL',
+        properties: {
+          name: 'Utility',
+          dynamicX: '0.5 * ${screen_width}',
+          dynamicY: '0.1 * ${screen_height}',
+          width: 60,
+          height: 38,
+        },
         buttonProperties: [
           {
             name: 'F5',
             keycodes: [294, 0, 0, 0],
-            dynamicX: '0.5 * ${screen_width}',
-            dynamicY: '0.1 * ${screen_height}',
             width: 48,
             height: 40,
             bgColor: 1291845632,
@@ -283,7 +319,7 @@ test('importProfileFromJson parses external original PojavLauncher JSON with dyn
   assert.equal(pri.actionType, 'mouse_button');
   assert.equal(pri.mouseButton, 1);
   assert.ok(pri.xFraction > 0.9);
-  assert.equal(pri.bgColorHex, '#000000');
+  assert.equal(pri.bgColorHex, '#4D000000');
 
   const mouse = imported.profile.buttons.find((b) => b.label === 'Mouse')!;
   assert.equal(mouse.actionType, 'special_cursor');
@@ -294,14 +330,15 @@ test('importProfileFromJson parses external original PojavLauncher JSON with dyn
   assert.equal(combo.macroSteps?.[0].keyCodeName, 'KEYCODE_SPACE');
   assert.equal(combo.macroSteps?.[1].keyCodeName, 'BUTTON_PRIMARY');
 
-  const f5 = imported.profile.buttons.find((b) => b.label === 'F5')!;
-  assert.equal(f5.keyCodeName, 'KEYCODE_F5');
+  const drawer = imported.profile.buttons.find((b) => b.actionType === 'drawer')!;
+  assert.ok(drawer);
+  assert.equal(drawer.drawerButtons?.[0].keyCodeName, 'KEYCODE_F5');
 
   const stick = imported.profile.buttons.find((b) => b.actionType === 'joystick')!;
   assert.ok(stick);
 });
 
-test('evaluateDynamicExpression and ARGB color helpers work safely without eval', () => {
+test('evaluateDynamicExpression and 8-digit ARGB color helpers work safely without eval', () => {
   const x = evaluateDynamicExpression('(${screen_width} - ${width}) / 2 + ${margin}', {
     screen_width: 920,
     screen_height: 518,
@@ -311,10 +348,10 @@ test('evaluateDynamicExpression and ARGB color helpers work safely without eval'
   });
   assert.equal(x, 434);
 
-  const packed = packArgbInt('#22252A', 0.52);
+  const packed = packArgbInt('#4D000000', 0.30);
   const unpacked = unpackArgbInt(packed);
-  assert.equal(unpacked.hex, '#22252A');
-  assert.ok(Math.abs(unpacked.opacity - 0.52) <= 0.02);
+  assert.equal(unpacked.hex, '#4D000000');
+  assert.equal(hexArgbToCssRgba('#4D000000', 1), 'rgba(0, 0, 0, 0.302)');
 });
 
 test('importProfileFromJson rejects malformed or incomplete JSON payloads', () => {
@@ -322,9 +359,9 @@ test('importProfileFromJson rejects malformed or incomplete JSON payloads', () =
   assert.throws(() => importProfileFromJson('{"hello": "world"}'), /Unrecognized JSON format/);
 });
 
-test('computeTouchClusters merges hotbar swipeable keys while keeping joystick and standalone tiles isolated', () => {
-  const pvp = PRESET_PROFILES[0];
-  const clusters = computeTouchClusters(pvp.buttons, 920, 518, 1, 28);
+test('computeTouchClusters merges hotbar swipeable keys while keeping joystick, drawer, and standalone tiles isolated', () => {
+  const def = PRESET_PROFILES[0];
+  const clusters = computeTouchClusters(def.buttons, 920, 518, 1, 28, true, {});
   const hotbarCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'hotbar_1'));
   assert.ok(hotbarCluster);
   assert.equal(hotbarCluster.buttons.filter((b) => b.id.startsWith('hotbar_')).length, 9);
@@ -333,22 +370,27 @@ test('computeTouchClusters merges hotbar swipeable keys while keeping joystick a
   assert.ok(stickCluster);
   assert.equal(stickCluster.buttons.length, 1);
 
-  const kbCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'pv_kb'));
-  assert.ok(kbCluster);
-  assert.equal(kbCluster.buttons.length, 1);
+  const drawerClosed = clusters.find((c) => c.buttons.some((b) => b.actionType === 'drawer'))!;
+  const drawerOpen = computeTouchClusters(def.buttons, 920, 518, 1, 28, true, { [drawerClosed.buttons[0].id]: true })
+    .find((c) => c.buttons.some((b) => b.actionType === 'drawer'))!;
+  assert.ok(drawerOpen.bottomPx > drawerClosed.bottomPx);
 
-  const isolatedClusters = computeTouchClusters(pvp.buttons, 920, 518, 1, 28, false);
-  assert.equal(isolatedClusters.length, pvp.buttons.length);
+  const escCluster = clusters.find((c) => c.buttons.some((b) => b.id === 'pv_esc'));
+  assert.ok(escCluster);
+  assert.equal(escCluster.buttons.length, 1);
+
+  const isolatedClusters = computeTouchClusters(def.buttons, 920, 518, 1, 28, false);
+  assert.equal(isolatedClusters.length, def.buttons.length);
 });
 
 test('resolveSwipeTransition keeps button latched when globalSwipeableEnabled is false', () => {
-  const pvp = PRESET_PROFILES[0];
-  const slot2 = pvp.buttons.find((b) => b.id === 'hotbar_2')!;
+  const def = PRESET_PROFILES[0];
+  const slot2 = def.buttons.find((b) => b.id === 'hotbar_2')!;
   const canvasW = 920;
   const canvasH = 518;
 
   const locked = resolveSwipeTransition(
-    pvp.buttons,
+    def.buttons,
     'hotbar_1',
     slot2.xFraction * canvasW + 12,
     slot2.yFraction * canvasH + 12,
@@ -363,5 +405,3 @@ test('resolveSwipeTransition keeps button latched when globalSwipeableEnabled is
   assert.equal(locked.pressedButton, null);
   assert.equal(locked.nextActiveButtonId, 'hotbar_1');
 });
-
-

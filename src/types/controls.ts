@@ -1,6 +1,15 @@
 export type TriggerMode = 'momentary' | 'toggle';
 
-export type ActionType = 'key' | 'mouse_button' | 'macro' | 'joystick' | 'special_cursor';
+export type ActionType =
+  | 'key'
+  | 'mouse_button'
+  | 'macro'
+  | 'joystick'
+  | 'drawer'
+  | 'touch_point'
+  | 'special_cursor';
+
+export type DrawerOrientation = 'VERTICAL' | 'HORIZONTAL' | 'UP' | 'DOWN' | 'LEFT' | 'RIGHT';
 
 export type MacroStepAction = 'tap' | 'down' | 'up' | 'delay';
 
@@ -27,6 +36,8 @@ export interface ControlButtonData {
   mouseButton: number;
   xFraction: number;
   yFraction: number;
+  xExpression?: string;
+  yExpression?: string;
   widthDp: number;
   heightDp: number;
   cornerRadiusDp: number;
@@ -40,6 +51,10 @@ export interface ControlButtonData {
   swipeGroup: string | null;
   macroSteps?: MacroStep[];
   macroLoopWhileHeld?: boolean;
+  drawerOrientation?: DrawerOrientation;
+  drawerButtons?: ControlButtonData[];
+  tapXFraction?: number;
+  tapYFraction?: number;
 }
 
 export interface LaunchAppTarget {
@@ -97,7 +112,7 @@ export interface InjectedEventLog {
   id: string;
   timestamp: string;
   backend: InputBackendMode;
-  eventType: 'KEY_DOWN' | 'KEY_UP' | 'MOUSE_DOWN' | 'MOUSE_UP' | 'MOUSE_MOVE';
+  eventType: 'KEY_DOWN' | 'KEY_UP' | 'MOUSE_DOWN' | 'MOUSE_UP' | 'MOUSE_MOVE' | 'TOUCH_DOWN' | 'TOUCH_UP';
   code: string;
   detail: string;
 }

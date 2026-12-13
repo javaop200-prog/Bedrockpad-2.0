@@ -26,13 +26,19 @@ class ProfileRepository(private val context: Context) {
     }
 
     private fun sanitizeButton(btn: com.bedrockpad.overlay.model.ControlButtonData): com.bedrockpad.overlay.model.ControlButtonData {
-        val safeW = btn.widthDp.takeIf { it.isFinite() }?.coerceIn(24f, 220f) ?: 58f
-        val safeH = btn.heightDp.takeIf { it.isFinite() }?.coerceIn(24f, 220f) ?: 56f
-        val safeX = btn.xFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.96f) ?: 0.5f
-        val safeY = btn.yFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.96f) ?: 0.5f
-        val safeOpacity = btn.bgOpacity.takeIf { it.isFinite() }?.coerceIn(0.05f, 1f) ?: 0.52f
+        val safeW = btn.widthDp.takeIf { it.isFinite() }?.coerceIn(20f, 280f) ?: 58f
+        val safeH = btn.heightDp.takeIf { it.isFinite() }?.coerceIn(20f, 280f) ?: 56f
+        val safeX = btn.xFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.98f) ?: 0.5f
+        val safeY = btn.yFraction.takeIf { it.isFinite() }?.coerceIn(0f, 0.98f) ?: 0.5f
+        val safeOpacity = btn.bgOpacity.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.52f
         val safeCorner = btn.cornerRadiusDp.takeIf { it.isFinite() }?.coerceIn(0f, 999f) ?: 2f
         val safeStroke = btn.strokeWidthDp.takeIf { it.isFinite() }?.coerceIn(0f, 8f) ?: 1f
+        val safeTapX = btn.tapXFraction.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f
+        val safeTapY = btn.tapYFraction.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.5f
+        val cleanedChildren = btn.drawerButtons
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+            .map { sanitizeButton(it) }
         return btn.copy(
             xFraction = safeX,
             yFraction = safeY,
@@ -40,7 +46,10 @@ class ProfileRepository(private val context: Context) {
             heightDp = safeH,
             bgOpacity = safeOpacity,
             cornerRadiusDp = safeCorner,
-            strokeWidthDp = safeStroke
+            strokeWidthDp = safeStroke,
+            tapXFraction = safeTapX,
+            tapYFraction = safeTapY,
+            drawerButtons = cleanedChildren
         )
     }
 

@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     installedApps = queryLaunchableApps()
+                    handleOverlayActionIntent(intent)
                 }
 
                 val tick = permissionRefreshTick
@@ -199,6 +200,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOverlayActionIntent(intent)
+    }
+
+    private fun handleOverlayActionIntent(intent: Intent?) {
+        val action = intent?.getStringExtra(EXTRA_OVERLAY_ACTION) ?: return
+        intent.removeExtra(EXTRA_OVERLAY_ACTION)
+        when (action) {
+            ACTION_IMPORT_JSON -> {
+                runCatching { importJsonLauncher.launch(arrayOf("application/json", "*/*")) }
+            }
+            ACTION_EXPORT_JSON -> {
+                val raw = intent.getStringExtra(EXTRA_EXPORT_JSON_PAYLOAD)
+                val fileName = intent.getStringExtra(EXTRA_EXPORT_FILE_NAME) ?: "bedrockpad_layout.json"
+                if (!raw.isNullOrBlank()) {
+                    pendingExportJson = raw
+                    runCatching { exportJsonLauncher.launch(fileName) }
+                }
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         permissionRefreshTick++
@@ -271,5 +296,13 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(this, "Overlay started ($pkg not installed)", Toast.LENGTH_LONG).show()
         }
+    }
+
+    companion object {
+        const val EXTRA_OVERLAY_ACTION = "com.bedrockpad.overlay.OVERLAY_ACTION"
+        const val ACTION_IMPORT_JSON = "import_json"
+        const val ACTION_EXPORT_JSON = "export_json"
+        const val EXTRA_EXPORT_JSON_PAYLOAD = "export_json_payload"
+        const val EXTRA_EXPORT_FILE_NAME = "export_file_name"
     }
 }

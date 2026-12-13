@@ -34,7 +34,7 @@ function loadInitialProfiles(): ControlProfile[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
         return parsed.map((prof: ControlProfile) => {
-          if (prof.id === 'preset_pojav_pvp' && (prof.version ?? 0) < 4) {
+          if (prof.id === 'preset_pojav_pvp' && (prof.version ?? 0) < 6) {
             return PRESET_PROFILES[0];
           }
           return prof;
@@ -247,8 +247,11 @@ export default function App() {
             settings={settings}
             permissions={permissions}
             onSelectProfile={setActiveProfileId}
+            onCreateProfile={handleCreateProfile}
+            onDeleteProfile={handleDeleteProfile}
             onUpdateProfile={handleUpdateProfile}
             onUpdateSettings={setSettings}
+            onImportJsonText={handleImportJsonText}
             onExportJson={handleExportProfileJson}
           />
         )}

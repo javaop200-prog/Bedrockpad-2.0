@@ -37,15 +37,101 @@ export function clampButtonPosition(
   };
 }
 
+export interface DrawerChildLayout {
+  child: ControlButtonData;
+  leftPx: number;
+  topPx: number;
+  widthPx: number;
+  heightPx: number;
+}
+
+export function resolveDrawerChildrenRects(
+  drawer: ControlButtonData,
+  canvasWidthPx: number,
+  canvasHeightPx: number,
+  densityScale = 1
+): DrawerChildLayout[] {
+  const children = drawer.drawerButtons ?? [];
+  if (drawer.actionType !== 'drawer' || children.length === 0) return [];
+
+  const headerLeft = drawer.xFraction * canvasWidthPx;
+  const headerTop = drawer.yFraction * canvasHeightPx;
+  const headerW = drawer.widthDp * densityScale;
+  const headerH = drawer.heightDp * densityScale;
+  const gapPx = 4 * densityScale;
+  const ori = (drawer.drawerOrientation ?? 'VERTICAL').toUpperCase();
+  const isHorizontal = ori === 'HORIZONTAL' || ori === 'LEFT' || ori === 'RIGHT';
+
+  const result: DrawerChildLayout[] = [];
+  if (isHorizontal) {
+    const totalW = children.reduce((acc, c) => acc + c.widthDp * densityScale + gapPx, 0);
+    const expandLeft =
+      ori === 'LEFT' ? true : ori === 'RIGHT' ? false : headerLeft + headerW + totalW > canvasWidthPx;
+    let cursorX = expandLeft ? headerLeft - gapPx : headerLeft + headerW + gapPx;
+
+    for (const child of children) {
+      const cw = child.widthDp * densityScale;
+      const ch = child.heightDp * densityScale;
+      const rawLeft = expandLeft ? cursorX - cw : cursorX;
+      const clampedLeft = Math.min(Math.max(0, canvasWidthPx - cw), Math.max(0, rawLeft));
+      const clampedTop = Math.min(Math.max(0, canvasHeightPx - ch), Math.max(0, headerTop));
+      result.push({ child, leftPx: clampedLeft, topPx: clampedTop, widthPx: cw, heightPx: ch });
+      cursorX = expandLeft ? clampedLeft - gapPx : clampedLeft + cw + gapPx;
+    }
+  } else {
+    const totalH = children.reduce((acc, c) => acc + c.heightDp * densityScale + gapPx, 0);
+    const expandUp =
+      ori === 'UP' ? true : ori === 'DOWN' ? false : headerTop + headerH + totalH > canvasHeightPx;
+    let cursorY = expandUp ? headerTop - gapPx : headerTop + headerH + gapPx;
+
+    for (const child of children) {
+      const cw = child.widthDp * densityScale;
+      const ch = child.heightDp * densityScale;
+      const rawTop = expandUp ? cursorY - ch : cursorY;
+      const clampedLeft = Math.min(Math.max(0, canvasWidthPx - cw), Math.max(0, headerLeft));
+      const clampedTop = Math.min(Math.max(0, canvasHeightPx - ch), Math.max(0, rawTop));
+      result.push({ child, leftPx: clampedLeft, topPx: clampedTop, widthPx: cw, heightPx: ch });
+      cursorY = expandUp ? clampedTop - gapPx : clampedTop + ch + gapPx;
+    }
+  }
+
+  return result;
+}
+
+export function getVisibleInteractiveButtons(
+  buttons: ControlButtonData[],
+  canvasWidthPx: number,
+  canvasHeightPx: number,
+  openDrawerIds: Record<string, boolean> = {}
+): ControlButtonData[] {
+  const flat: ControlButtonData[] = [];
+  for (const btn of buttons) {
+    flat.push(btn);
+    if (btn.actionType === 'drawer' && openDrawerIds[btn.id]) {
+      const expanded = resolveDrawerChildrenRects(btn, canvasWidthPx, canvasHeightPx, 1);
+      for (const item of expanded) {
+        flat.push({
+          ...item.child,
+          xFraction: item.leftPx / Math.max(1, canvasWidthPx),
+          yFraction: item.topPx / Math.max(1, canvasHeightPx),
+        });
+      }
+    }
+  }
+  return flat;
+}
+
 export function hitTestButton(
   buttons: ControlButtonData[],
   pxX: number,
   pxY: number,
   canvasWidthPx: number,
-  canvasHeightPx: number
+  canvasHeightPx: number,
+  openDrawerIds: Record<string, boolean> = {}
 ): ControlButtonData | null {
-  for (let i = buttons.length - 1; i >= 0; i -= 1) {
-    const btn = buttons[i];
+  const interactive = getVisibleInteractiveButtons(buttons, canvasWidthPx, canvasHeightPx, openDrawerIds);
+  for (let i = interactive.length - 1; i >= 0; i -= 1) {
+    const btn = interactive[i];
     const left = btn.xFraction * canvasWidthPx;
     const top = btn.yFraction * canvasHeightPx;
     const right = left + btn.widthDp;
@@ -73,7 +159,8 @@ export function resolveSwipeTransition(
   swipeDistancePx: number,
   swipeThresholdDp: number,
   swipeChainActive = false,
-  globalSwipeableEnabled = true
+  globalSwipeableEnabled = true,
+  openDrawerIds: Record<string, boolean> = {}
 ): SwipeTransitionResult {
   if (!globalSwipeableEnabled || swipeDistancePx < swipeThresholdDp) {
     return {
@@ -83,12 +170,13 @@ export function resolveSwipeTransition(
     };
   }
 
+  const interactive = getVisibleInteractiveButtons(buttons, canvasWidthPx, canvasHeightPx, openDrawerIds);
   const currentBtn = currentActiveButtonId
-    ? buttons.find((b) => b.id === currentActiveButtonId) ?? null
+    ? interactive.find((b) => b.id === currentActiveButtonId) ?? null
     : null;
-  const hitBtn = hitTestButton(buttons, pointerX, pointerY, canvasWidthPx, canvasHeightPx);
+  const hitBtn = hitTestButton(buttons, pointerX, pointerY, canvasWidthPx, canvasHeightPx, openDrawerIds);
 
-  if (!hitBtn) {
+  if (!hitBtn || hitBtn.actionType === 'drawer') {
     if (currentBtn && (currentBtn.swipeable || swipeChainActive)) {
       return {
         releasedButton: currentBtn.triggerMode === 'momentary' ? currentBtn : null,
@@ -223,7 +311,10 @@ export function cloneButtonInList(
     name: `${source.name} Clone`,
     xFraction: Number(nextX.toFixed(4)),
     yFraction: Number(nextY.toFixed(4)),
+    xExpression: `${nextX.toFixed(4)} * \${screen_width}`,
+    yExpression: `${nextY.toFixed(4)} * \${screen_height}`,
     macroSteps: source.macroSteps ? source.macroSteps.map((s) => ({ ...s, id: `${s.id}_${Math.random().toString(36).slice(2, 5)}` })) : undefined,
+    drawerButtons: source.drawerButtons ? source.drawerButtons.map((c) => ({ ...c, id: `${c.id}_${Math.random().toString(36).slice(2, 5)}` })) : undefined,
   };
 
   return {
@@ -319,12 +410,14 @@ export function importProfileFromJson(
 
   if (typeof rawProfile.name !== 'string' || !Array.isArray(rawProfile.buttons)) {
     throw new Error(
-      'Unrecognized JSON format. Expected original PojavLauncher (mControlDataList / mJoystickDataList) or BedrockPad layout.'
+      'Unrecognized JSON format. Expected original PojavLauncher (mControlDataList / mJoystickDataList / mDrawerDataList) or BedrockPad layout.'
     );
   }
 
-  const normalizedButtons: ControlButtonData[] = rawProfile.buttons.map((item, idx) => {
+  const normalizeRawButton = (item: unknown, idx: number): ControlButtonData => {
     const b = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const xFrac = typeof b.xFraction === 'number' ? Math.min(1, Math.max(0, b.xFraction)) : 0.5;
+    const yFrac = typeof b.yFraction === 'number' ? Math.min(1, Math.max(0, b.yFraction)) : 0.5;
     return {
       id: typeof b.id === 'string' && b.id ? b.id : `btn_${idx}_${Date.now()}`,
       name: typeof b.name === 'string' ? b.name : `Button ${idx + 1}`,
@@ -333,29 +426,48 @@ export function importProfileFromJson(
         b.actionType === 'mouse_button' ||
         b.actionType === 'special_cursor' ||
         b.actionType === 'macro' ||
-        b.actionType === 'joystick'
+        b.actionType === 'joystick' ||
+        b.actionType === 'drawer' ||
+        b.actionType === 'touch_point'
           ? b.actionType
           : 'key',
       keyCode: typeof b.keyCode === 'number' ? b.keyCode : 62,
       keyCodeName: typeof b.keyCodeName === 'string' ? b.keyCodeName : 'KEYCODE_SPACE',
       mouseButton: typeof b.mouseButton === 'number' ? b.mouseButton : 0,
-      xFraction: typeof b.xFraction === 'number' ? Math.min(1, Math.max(0, b.xFraction)) : 0.5,
-      yFraction: typeof b.yFraction === 'number' ? Math.min(1, Math.max(0, b.yFraction)) : 0.5,
-      widthDp: typeof b.widthDp === 'number' ? Math.min(180, Math.max(28, b.widthDp)) : 56,
-      heightDp: typeof b.heightDp === 'number' ? Math.min(180, Math.max(28, b.heightDp)) : 56,
+      xFraction: xFrac,
+      yFraction: yFrac,
+      xExpression: typeof b.xExpression === 'string' ? b.xExpression : `${xFrac.toFixed(4)} * \${screen_width}`,
+      yExpression: typeof b.yExpression === 'string' ? b.yExpression : `${yFrac.toFixed(4)} * \${screen_height}`,
+      widthDp: typeof b.widthDp === 'number' ? Math.min(280, Math.max(20, b.widthDp)) : 56,
+      heightDp: typeof b.heightDp === 'number' ? Math.min(280, Math.max(20, b.heightDp)) : 56,
       cornerRadiusDp: typeof b.cornerRadiusDp === 'number' ? Math.min(999, Math.max(0, b.cornerRadiusDp)) : 2,
-      bgOpacity: typeof b.bgOpacity === 'number' ? Math.min(1, Math.max(0.05, b.bgOpacity)) : 0.52,
-      bgColorHex: typeof b.bgColorHex === 'string' ? b.bgColorHex : '#22252A',
-      strokeWidthDp: typeof b.strokeWidthDp === 'number' ? Math.min(6, Math.max(0, b.strokeWidthDp)) : 1,
-      strokeColorHex: typeof b.strokeColorHex === 'string' ? b.strokeColorHex : '#525866',
-      textColorHex: typeof b.textColorHex === 'string' ? b.textColorHex : '#F8FAFC',
+      bgOpacity: typeof b.bgOpacity === 'number' ? Math.min(1, Math.max(0, b.bgOpacity)) : 0.52,
+      bgColorHex: typeof b.bgColorHex === 'string' ? b.bgColorHex : '#4D000000',
+      strokeWidthDp: typeof b.strokeWidthDp === 'number' ? Math.min(8, Math.max(0, b.strokeWidthDp)) : 1,
+      strokeColorHex: typeof b.strokeColorHex === 'string' ? b.strokeColorHex : '#FFFFFFFF',
+      textColorHex: typeof b.textColorHex === 'string' ? b.textColorHex : '#FFFFFFFF',
       triggerMode: b.triggerMode === 'toggle' ? 'toggle' : 'momentary',
       swipeable: Boolean(b.swipeable),
       swipeGroup: typeof b.swipeGroup === 'string' ? b.swipeGroup : null,
       macroSteps: Array.isArray(b.macroSteps) ? (b.macroSteps as MacroStep[]) : undefined,
       macroLoopWhileHeld: Boolean(b.macroLoopWhileHeld),
+      drawerOrientation:
+        b.drawerOrientation === 'HORIZONTAL' ||
+        b.drawerOrientation === 'UP' ||
+        b.drawerOrientation === 'DOWN' ||
+        b.drawerOrientation === 'LEFT' ||
+        b.drawerOrientation === 'RIGHT'
+          ? b.drawerOrientation
+          : 'VERTICAL',
+      drawerButtons: Array.isArray(b.drawerButtons)
+        ? b.drawerButtons.map((c, cIdx) => normalizeRawButton(c, 500 + cIdx))
+        : undefined,
+      tapXFraction: typeof b.tapXFraction === 'number' ? Math.min(1, Math.max(0, b.tapXFraction)) : 0.5,
+      tapYFraction: typeof b.tapYFraction === 'number' ? Math.min(1, Math.max(0, b.tapYFraction)) : 0.5,
     };
-  });
+  };
+
+  const normalizedButtons = rawProfile.buttons.map((item, idx) => normalizeRawButton(item, idx));
 
   const importedProfile: ControlProfile = {
     id: generateId(),
@@ -386,7 +498,8 @@ export function computeTouchClusters(
   screenH: number,
   densityScale = 1,
   adjacencyGapDp = 28,
-  globalSwipeableEnabled = true
+  globalSwipeableEnabled = true,
+  openDrawerIds: Record<string, boolean> = {}
 ): TouchClusterWindow[] {
   if (buttons.length === 0) return [];
   const gapPx = adjacencyGapDp * densityScale;
@@ -400,14 +513,26 @@ export function computeTouchClusters(
   }
 
   const boxes: RectBox[] = buttons.map((btn) => {
-    const left = btn.xFraction * screenW;
-    const top = btn.yFraction * screenH;
+    let left = btn.xFraction * screenW;
+    let top = btn.yFraction * screenH;
+    let right = left + btn.widthDp * densityScale;
+    let bottom = top + btn.heightDp * densityScale;
+
+    if (btn.actionType === 'drawer' && openDrawerIds[btn.id]) {
+      for (const childRect of resolveDrawerChildrenRects(btn, screenW, screenH, densityScale)) {
+        left = Math.min(left, childRect.leftPx);
+        top = Math.min(top, childRect.topPx);
+        right = Math.max(right, childRect.leftPx + childRect.widthPx);
+        bottom = Math.max(bottom, childRect.topPx + childRect.heightPx);
+      }
+    }
+
     return {
       btn,
       left,
       top,
-      right: left + btn.widthDp * densityScale,
-      bottom: top + btn.heightDp * densityScale,
+      right,
+      bottom,
     };
   });
 
@@ -418,6 +543,7 @@ export function computeTouchClusters(
   const canSwipeMerge = (a: RectBox, b: RectBox): boolean => {
     if (!globalSwipeableEnabled) return false;
     if (a.btn.actionType === 'joystick' || b.btn.actionType === 'joystick') return false;
+    if (a.btn.actionType === 'drawer' || b.btn.actionType === 'drawer') return false;
     if (!a.btn.swipeable && !b.btn.swipeable) return false;
     const sameGroup = Boolean(a.btn.swipeGroup) && a.btn.swipeGroup === b.btn.swipeGroup;
     const margin = sameGroup ? gapPx * 1.8 : gapPx;
@@ -472,4 +598,3 @@ export function computeTouchClusters(
 
   return clusters;
 }
-

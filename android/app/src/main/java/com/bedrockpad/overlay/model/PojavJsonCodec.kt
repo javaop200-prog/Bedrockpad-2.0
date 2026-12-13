@@ -13,10 +13,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
-import kotlin.math.roundToInt
 
 /**
  * Bidirectional codec for original PojavLauncher / ZalithLauncher control layout JSONs
@@ -83,64 +81,108 @@ object PojavJsonCodec {
             root.containsKey("controls")
     }
 
-    fun exportToPojavJson(profile: ControlProfile, settings: GlobalSettings, json: Json): String {
-        val controlsArray = buildJsonArray {
-            profile.buttons.filter { it.actionType != ActionType.JOYSTICK }.forEach { btn ->
-                val keycodes = if (btn.actionType == ActionType.MACRO && btn.macroSteps.isNotEmpty()) {
-                    val mapped = btn.macroSteps
-                        .filter { it.action != MacroStepAction.DELAY }
-                        .take(4)
-                        .map { androidToGlfwCode(it.targetType, it.keyCode, it.mouseButton) }
-                    listOf(
-                        mapped.getOrElse(0) { 0 },
-                        mapped.getOrElse(1) { 0 },
-                        mapped.getOrElse(2) { 0 },
-                        mapped.getOrElse(3) { 0 }
-                    )
-                } else {
-                    listOf(androidToGlfwCode(btn.actionType, btn.keyCode, btn.mouseButton), 0, 0, 0)
-                }
+    private fun buildPojavControlJsonObject(btn: ControlButtonData, json: Json): JsonObject {
+        val keycodes = if (btn.actionType == ActionType.MACRO && btn.macroSteps.isNotEmpty()) {
+            val mapped = btn.macroSteps
+                .filter { it.action != MacroStepAction.DELAY }
+                .take(4)
+                .map { androidToGlfwCode(it.targetType, it.keyCode, it.mouseButton) }
+            listOf(
+                mapped.getOrElse(0) { 0 },
+                mapped.getOrElse(1) { 0 },
+                mapped.getOrElse(2) { 0 },
+                mapped.getOrElse(3) { 0 }
+            )
+        } else {
+            listOf(androidToGlfwCode(btn.actionType, btn.keyCode, btn.mouseButton), 0, 0, 0)
+        }
 
-                add(
-                    buildJsonObject {
-                        put("name", btn.label)
-                        put("keycodes", buildJsonArray { keycodes.forEach { add(JsonPrimitive(it)) } })
-                        put("dynamicX", "${"%.4f".format(btn.xFraction)} * \${screen_width}")
-                        put("dynamicY", "${"%.4f".format(btn.yFraction)} * \${screen_height}")
-                        put("width", btn.widthDp)
-                        put("height", btn.heightDp)
-                        put("bgColor", packArgb(btn.bgColorHex, btn.bgOpacity))
-                        put("strokeColor", packArgb(btn.strokeColorHex, 1f))
-                        put("strokeWidth", btn.strokeWidthDp)
-                        put("cornerRadius", btn.cornerRadiusDp)
-                        put("opacity", btn.bgOpacity)
-                        put("isToggle", btn.triggerMode == TriggerMode.TOGGLE)
-                        put("isSwipeable", btn.swipeable)
-                        put("passThruEnabled", btn.passThrough)
-                        put("displayInGame", true)
-                        put("displayInMenu", true)
-                        put("isDynamicBtn", false)
-                        put("bedrockpadId", btn.id)
-                        put("bedrockpadName", btn.name)
-                        if (btn.actionType == ActionType.MACRO && btn.macroSteps.isNotEmpty()) {
-                            put("bedrockpadMacroLoopWhileHeld", btn.macroLoopWhileHeld)
-                            put("bedrockpadMacroSteps", json.encodeToJsonElement(kotlinx.serialization.builtins.ListSerializer(MacroStep.serializer()), btn.macroSteps))
-                        }
-                    }
+        val dynX = btn.xExpression.takeIf { it.isNotBlank() }
+            ?: "${"%.4f".format(btn.xFraction)} * \${screen_width}"
+        val dynY = btn.yExpression.takeIf { it.isNotBlank() }
+            ?: "${"%.4f".format(btn.yFraction)} * \${screen_height}"
+
+        return buildJsonObject {
+            put("name", btn.label)
+            put("keycodes", buildJsonArray { keycodes.forEach { add(JsonPrimitive(it)) } })
+            put("dynamicX", dynX)
+            put("dynamicY", dynY)
+            put("width", btn.widthDp)
+            put("height", btn.heightDp)
+            put("bgColor", ArgbColorUtil.toArgbInt(btn.bgColorHex, btn.bgOpacity))
+            put("strokeColor", ArgbColorUtil.toArgbInt(btn.strokeColorHex, 1f, 0xFFFFFF))
+            put("strokeWidth", btn.strokeWidthDp)
+            put("cornerRadius", btn.cornerRadiusDp)
+            put("opacity", btn.bgOpacity)
+            put("isToggle", btn.triggerMode == TriggerMode.TOGGLE)
+            put("isSwipeable", btn.swipeable)
+            put("passThruEnabled", btn.passThrough)
+            put("displayInGame", true)
+            put("displayInMenu", true)
+            put("isDynamicBtn", false)
+            put("bedrockpadId", btn.id)
+            put("bedrockpadName", btn.name)
+            put("bedrockpadActionType", btn.actionType.name)
+            if (btn.actionType == ActionType.TOUCH_POINT || btn.tapXFraction != 0.5f || btn.tapYFraction != 0.5f) {
+                put("bedrockpadTapX", btn.tapXFraction)
+                put("bedrockpadTapY", btn.tapYFraction)
+            }
+            if (btn.actionType == ActionType.MACRO && btn.macroSteps.isNotEmpty()) {
+                put("bedrockpadMacroLoopWhileHeld", btn.macroLoopWhileHeld)
+                put(
+                    "bedrockpadMacroSteps",
+                    json.encodeToJsonElement(
+                        kotlinx.serialization.builtins.ListSerializer(MacroStep.serializer()),
+                        btn.macroSteps
+                    )
                 )
             }
+        }
+    }
+
+    fun exportToPojavJson(profile: ControlProfile, settings: GlobalSettings, json: Json): String {
+        val controlsArray = buildJsonArray {
+            profile.buttons
+                .filter { it.actionType != ActionType.JOYSTICK && it.actionType != ActionType.DRAWER }
+                .forEach { btn -> add(buildPojavControlJsonObject(btn, json)) }
+        }
+
+        val drawersArray = buildJsonArray {
+            profile.buttons
+                .filter { it.actionType == ActionType.DRAWER }
+                .forEach { drawer ->
+                    add(
+                        buildJsonObject {
+                            put("properties", buildPojavControlJsonObject(drawer, json))
+                            put("orientation", drawer.drawerOrientation)
+                            put("isOpen", false)
+                            put(
+                                "buttonProperties",
+                                buildJsonArray {
+                                    drawer.drawerButtons.forEach { child ->
+                                        add(buildPojavControlJsonObject(child, json))
+                                    }
+                                }
+                            )
+                        }
+                    )
+                }
         }
 
         val joysticksArray = buildJsonArray {
             profile.buttons.filter { it.actionType == ActionType.JOYSTICK }.forEach { stick ->
+                val dynX = stick.xExpression.takeIf { it.isNotBlank() }
+                    ?: "${"%.4f".format(stick.xFraction)} * \${screen_width}"
+                val dynY = stick.yExpression.takeIf { it.isNotBlank() }
+                    ?: "${"%.4f".format(stick.yFraction)} * \${screen_height}"
                 add(
                     buildJsonObject {
-                        put("dynamicX", "${"%.4f".format(stick.xFraction)} * \${screen_width}")
-                        put("dynamicY", "${"%.4f".format(stick.yFraction)} * \${screen_height}")
+                        put("dynamicX", dynX)
+                        put("dynamicY", dynY)
                         put("width", stick.widthDp)
                         put("height", stick.heightDp)
-                        put("bgColor", packArgb(stick.bgColorHex, stick.bgOpacity))
-                        put("strokeColor", packArgb(stick.strokeColorHex, 1f))
+                        put("bgColor", ArgbColorUtil.toArgbInt(stick.bgColorHex, stick.bgOpacity))
+                        put("strokeColor", ArgbColorUtil.toArgbInt(stick.strokeColorHex, 1f, 0xFFFFFF))
                         put("strokeWidth", stick.strokeWidthDp)
                         put("opacity", stick.bgOpacity)
                         put("forwardLock", false)
@@ -158,7 +200,7 @@ object PojavJsonCodec {
             put("version", 8)
             put("scaledAt", 100.0)
             put("mControlDataList", controlsArray)
-            put("mDrawerDataList", buildJsonArray {})
+            put("mDrawerDataList", drawersArray)
             put("mJoystickDataList", joysticksArray)
             put("name", profile.name)
             put("description", profile.description)
@@ -184,12 +226,27 @@ object PojavJsonCodec {
         val drawerList = root["mDrawerDataList"] as? JsonArray
         drawerList?.forEachIndexed { dIdx, drawerElem ->
             val drawerObj = drawerElem as? JsonObject ?: return@forEachIndexed
-            val children = drawerObj["buttonProperties"] as? JsonArray ?: return@forEachIndexed
-            children.forEachIndexed { cIdx, childElem ->
-                (childElem as? JsonObject)?.let { child ->
-                    buttons.add(convertControlObject(child, 500 + dIdx * 20 + cIdx, scaleFactor, json))
+            val propsObj = (drawerObj["properties"] as? JsonObject) ?: JsonObject(emptyMap())
+            val orientation = ((drawerObj["orientation"] as? JsonPrimitive)?.contentOrNull ?: "VERTICAL").uppercase()
+            val childrenArr = drawerObj["buttonProperties"] as? JsonArray
+            val children = buildList {
+                childrenArr?.forEachIndexed { cIdx, childElem ->
+                    (childElem as? JsonObject)?.let { child ->
+                        add(convertControlObject(child, 500 + dIdx * 20 + cIdx, scaleFactor, json))
+                    }
                 }
             }
+            val headerBase = convertControlObject(propsObj, 400 + dIdx, scaleFactor, json)
+            buttons.add(
+                headerBase.copy(
+                    actionType = ActionType.DRAWER,
+                    keyCode = 0,
+                    mouseButton = 0,
+                    label = headerBase.label.ifBlank { "Drawer ${dIdx + 1}" },
+                    drawerOrientation = orientation,
+                    drawerButtons = children
+                )
+            )
         }
 
         val joystickList = root["mJoystickDataList"] as? JsonArray
@@ -225,29 +282,29 @@ object PojavJsonCodec {
     ): ControlButtonData {
         val label = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: "Key ${idx + 1}"
-        val widthDp = (((obj["width"] as? JsonPrimitive)?.floatOrNull ?: 58f) * scaleFactor).coerceIn(28f, 180f)
-        val heightDp = (((obj["height"] as? JsonPrimitive)?.floatOrNull ?: 56f) * scaleFactor).coerceIn(28f, 180f)
+        val widthDp = (((obj["width"] as? JsonPrimitive)?.floatOrNull ?: 58f) * scaleFactor).coerceIn(24f, 220f)
+        val heightDp = (((obj["height"] as? JsonPrimitive)?.floatOrNull ?: 56f) * scaleFactor).coerceIn(24f, 220f)
 
-        val xExpr = (obj["dynamicX"] as? JsonPrimitive)?.contentOrNull
-        val yExpr = (obj["dynamicY"] as? JsonPrimitive)?.contentOrNull
-        val xPx = if (!xExpr.isNullOrBlank()) {
+        val xExpr = (obj["dynamicX"] as? JsonPrimitive)?.contentOrNull ?: ""
+        val yExpr = (obj["dynamicY"] as? JsonPrimitive)?.contentOrNull ?: ""
+        val xPx = if (xExpr.isNotBlank()) {
             evaluateDynamicExpression(xExpr, REF_CANVAS_W, REF_CANVAS_H, widthDp, heightDp, scaleFactor)
         } else {
             val rawX = (obj["x"] as? JsonPrimitive)?.floatOrNull ?: 0f
             if (rawX <= 1f) rawX * REF_CANVAS_W else rawX
         }
-        val yPx = if (!yExpr.isNullOrBlank()) {
+        val yPx = if (yExpr.isNotBlank()) {
             evaluateDynamicExpression(yExpr, REF_CANVAS_W, REF_CANVAS_H, widthDp, heightDp, scaleFactor)
         } else {
             val rawY = (obj["y"] as? JsonPrimitive)?.floatOrNull ?: 0f
             if (rawY <= 1f) rawY * REF_CANVAS_H else rawY
         }
 
-        val xFraction = (xPx / REF_CANVAS_W).coerceIn(0f, 1f - widthDp / REF_CANVAS_W)
-        val yFraction = (yPx / REF_CANVAS_H).coerceIn(0f, 1f - heightDp / REF_CANVAS_H)
+        val xFraction = (xPx / REF_CANVAS_W).coerceIn(0f, (1f - widthDp / REF_CANVAS_W).coerceAtLeast(0f))
+        val yFraction = (yPx / REF_CANVAS_H).coerceIn(0f, (1f - heightDp / REF_CANVAS_H).coerceAtLeast(0f))
 
-        val (bgHex, bgAlpha) = unpackArgb(obj["bgColor"], "#22252A", 0.52f)
-        val (strokeHex, _) = unpackArgb(obj["strokeColor"], "#525866", 1f)
+        val (bgHex, bgAlpha) = unpackArgb(obj["bgColor"], "#4D000000", 0.52f)
+        val (strokeHex, _) = unpackArgb(obj["strokeColor"], "#FFFFFFFF", 1f)
         val opacity = ((obj["opacity"] as? JsonPrimitive)?.floatOrNull ?: bgAlpha).coerceIn(0.05f, 1f)
         val cornerRadius = ((obj["cornerRadius"] as? JsonPrimitive)?.floatOrNull ?: 2f).coerceIn(0f, 48f)
         val strokeWidth = ((obj["strokeWidth"] as? JsonPrimitive)?.floatOrNull ?: 1f).coerceIn(0f, 6f)
@@ -267,12 +324,16 @@ object PojavJsonCodec {
             }.getOrNull()
         }
 
+        val savedActionHint = (obj["bedrockpadActionType"] as? JsonPrimitive)?.contentOrNull
         var actionType = ActionType.KEY
         var keyCode = KeyEvent.KEYCODE_SPACE
         var mouseButton = 0
         var macroSteps: List<MacroStep> = emptyList()
 
-        if (!parsedMacros.isNullOrEmpty()) {
+        if (savedActionHint == ActionType.TOUCH_POINT.name) {
+            actionType = ActionType.TOUCH_POINT
+            keyCode = 0
+        } else if (!parsedMacros.isNullOrEmpty()) {
             actionType = ActionType.MACRO
             keyCode = 0
             macroSteps = parsedMacros
@@ -297,6 +358,9 @@ object PojavJsonCodec {
             mouseButton = mapped.third
         }
 
+        val tapX = (obj["bedrockpadTapX"] as? JsonPrimitive)?.floatOrNull?.coerceIn(0f, 1f) ?: 0.5f
+        val tapY = (obj["bedrockpadTapY"] as? JsonPrimitive)?.floatOrNull?.coerceIn(0f, 1f) ?: 0.5f
+
         return ControlButtonData(
             id = (obj["bedrockpadId"] as? JsonPrimitive)?.contentOrNull ?: UUID.randomUUID().toString(),
             name = (obj["bedrockpadName"] as? JsonPrimitive)?.contentOrNull ?: label,
@@ -306,6 +370,8 @@ object PojavJsonCodec {
             mouseButton = mouseButton,
             xFraction = xFraction,
             yFraction = yFraction,
+            xExpression = xExpr,
+            yExpression = yExpr,
             widthDp = widthDp,
             heightDp = heightDp,
             cornerRadiusDp = cornerRadius,
@@ -317,7 +383,9 @@ object PojavJsonCodec {
             swipeable = (obj["isSwipeable"] as? JsonPrimitive)?.booleanOrNull == true,
             passThrough = (obj["passThruEnabled"] as? JsonPrimitive)?.booleanOrNull == true,
             macroSteps = macroSteps,
-            macroLoopWhileHeld = (obj["bedrockpadMacroLoopWhileHeld"] as? JsonPrimitive)?.booleanOrNull == true
+            macroLoopWhileHeld = (obj["bedrockpadMacroLoopWhileHeld"] as? JsonPrimitive)?.booleanOrNull == true,
+            tapXFraction = tapX,
+            tapYFraction = tapY
         )
     }
 
@@ -326,25 +394,27 @@ object PojavJsonCodec {
         idx: Int,
         scaleFactor: Float
     ): ControlButtonData {
-        val widthDp = (((obj["width"] as? JsonPrimitive)?.floatOrNull ?: 128f) * scaleFactor).coerceIn(64f, 200f)
-        val heightDp = (((obj["height"] as? JsonPrimitive)?.floatOrNull ?: 128f) * scaleFactor).coerceIn(64f, 200f)
-        val xExpr = (obj["dynamicX"] as? JsonPrimitive)?.contentOrNull ?: "0.11 * \${screen_width}"
-        val yExpr = (obj["dynamicY"] as? JsonPrimitive)?.contentOrNull ?: "0.49 * \${screen_height}"
+        val widthDp = (((obj["width"] as? JsonPrimitive)?.floatOrNull ?: 128f) * scaleFactor).coerceIn(64f, 220f)
+        val heightDp = (((obj["height"] as? JsonPrimitive)?.floatOrNull ?: 128f) * scaleFactor).coerceIn(64f, 220f)
+        val xExpr = (obj["dynamicX"] as? JsonPrimitive)?.contentOrNull ?: "0.08 * \${screen_width}"
+        val yExpr = (obj["dynamicY"] as? JsonPrimitive)?.contentOrNull ?: "0.48 * \${screen_height}"
         val xPx = evaluateDynamicExpression(xExpr, REF_CANVAS_W, REF_CANVAS_H, widthDp, heightDp, scaleFactor)
         val yPx = evaluateDynamicExpression(yExpr, REF_CANVAS_W, REF_CANVAS_H, widthDp, heightDp, scaleFactor)
 
-        val (bgHex, bgAlpha) = unpackArgb(obj["bgColor"], "#22252A", 0.46f)
-        val (strokeHex, _) = unpackArgb(obj["strokeColor"], "#64748B", 1f)
+        val (bgHex, bgAlpha) = unpackArgb(obj["bgColor"], "#4D000000", 0.45f)
+        val (strokeHex, _) = unpackArgb(obj["strokeColor"], "#88FFFFFF", 1f)
         val opacity = ((obj["opacity"] as? JsonPrimitive)?.floatOrNull ?: bgAlpha).coerceIn(0.05f, 1f)
 
         return ControlButtonData(
             id = (obj["bedrockpadId"] as? JsonPrimitive)?.contentOrNull ?: "pojav_stick_$idx",
-            name = (obj["bedrockpadName"] as? JsonPrimitive)?.contentOrNull ?: "WASD Joystick",
+            name = (obj["bedrockpadName"] as? JsonPrimitive)?.contentOrNull ?: "Joystick",
             label = "STICK",
             actionType = ActionType.JOYSTICK,
             keyCode = 0,
-            xFraction = (xPx / REF_CANVAS_W).coerceIn(0f, 1f - widthDp / REF_CANVAS_W),
-            yFraction = (yPx / REF_CANVAS_H).coerceIn(0f, 1f - heightDp / REF_CANVAS_H),
+            xFraction = (xPx / REF_CANVAS_W).coerceIn(0f, (1f - widthDp / REF_CANVAS_W).coerceAtLeast(0f)),
+            yFraction = (yPx / REF_CANVAS_H).coerceIn(0f, (1f - heightDp / REF_CANVAS_H).coerceAtLeast(0f)),
+            xExpression = xExpr,
+            yExpression = yExpr,
             widthDp = widthDp,
             heightDp = heightDp,
             cornerRadiusDp = 999f,
@@ -379,24 +449,23 @@ object PojavJsonCodec {
         else -> androidToGlfw[keyCode] ?: 32
     }
 
-    private fun packArgb(hex: String, opacity: Float): Int {
-        val clean = hex.removePrefix("#")
-        val rgb = clean.toIntOrNull(16) ?: 0x22252A
-        val a = (opacity * 255f).roundToInt().coerceIn(0, 255)
-        return (a shl 24) or (rgb and 0x00FFFFFF)
-    }
-
     private fun unpackArgb(elem: JsonElement?, fallbackHex: String, fallbackAlpha: Float): Pair<String, Float> {
         val prim = elem as? JsonPrimitive ?: return fallbackHex to fallbackAlpha
         val intVal = prim.intOrNull
         if (intVal != null) {
             val alpha = ((intVal ushr 24) and 0xFF) / 255f
-            val hex = "#%06X".format(intVal and 0x00FFFFFF)
+            val hex = "#%08X".format(intVal)
             return hex to if (alpha > 0f) alpha else fallbackAlpha
         }
         val strVal = prim.contentOrNull
         if (strVal != null && strVal.startsWith("#")) {
-            return strVal to fallbackAlpha
+            val normalized = ArgbColorUtil.normalizeToArgbHex(strVal, fallbackAlpha, fallbackHex)
+            val parsedAlpha = if (normalized.length == 9) {
+                (normalized.substring(1, 3).toIntOrNull(16) ?: 130) / 255f
+            } else {
+                fallbackAlpha
+            }
+            return normalized to if (parsedAlpha > 0f) parsedAlpha else fallbackAlpha
         }
         return fallbackHex to fallbackAlpha
     }
@@ -458,8 +527,9 @@ object PojavJsonCodec {
         screenH: Float,
         btnW: Float,
         btnH: Float,
-        scaleFactor: Float
+        scaleFactor: Float = 1f
     ): Float {
+        if (expr.isBlank()) return 0f
         val substituted = expr
             .replace("\${screen_width}", screenW.toString())
             .replace("\${screen_height}", screenH.toString())
